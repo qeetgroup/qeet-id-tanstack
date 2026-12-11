@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **ID tokens are verified against `pq_jwks_uri`** when the discovery document has it: the key set that also holds
+  the ML-DSA keys, so an application whose tokens Qeet ID signs with ML-DSA-65 or ML-DSA-87 (post-quantum) signs
+  people in. ES256 keys are in both sets. ML-DSA needs `@qeet-id/node` with ML-DSA support and Node.js 24.7 or later.
+
 ## [0.2.0] — 2026-11-21
 
 Follows the Qeet ID API's rename of tenant to organization and its single token endpoint, through

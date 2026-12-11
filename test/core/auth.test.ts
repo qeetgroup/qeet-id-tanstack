@@ -442,6 +442,22 @@ describe("the session", () => {
   });
 });
 
+describe("the key set", () => {
+  it("verifies ID tokens against pq_jwks_uri when Qeet ID publishes it, the set with the ML-DSA keys too", async () => {
+    const { mock, signIn } = await setup();
+    mock.state.discovery = { pq_jwks_uri: `${BASE_URL}/.well-known/jwks-pq.json` };
+    await signIn();
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(0);
+  });
+
+  it("uses jwks_uri when there is no pq_jwks_uri", async () => {
+    const { mock, signIn } = await setup();
+    await signIn();
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
+  });
+});
+
 describe("the organisation's name, roles and permissions", () => {
   it("are looked up with the API key and cached for five minutes", async () => {
     const { auth, jar, signIn, advance, mock } = await setup({ env: { QEET_ID_API_KEY: API_KEY } });
