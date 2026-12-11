@@ -245,7 +245,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
         ...state.discovery,
       });
     }
-    if (request.method === "GET" && url.pathname === "/.well-known/jwks.json") {
+    if (request.method === "GET" && (url.pathname === "/.well-known/jwks.json" || url.pathname === "/.well-known/jwks-pq.json")) {
       return Response.json({ keys: [{ ...publicJwk, kid, use: "sig", alg: "ES256" }] });
     }
     if (request.method === "POST" && url.pathname === "/v1/oauth/token") return tokenEndpoint(call.form ?? {});

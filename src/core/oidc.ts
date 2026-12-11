@@ -150,7 +150,8 @@ export class OidcClient {
     this.#verifier ??= new TokenVerifier({
       issuer: metadata.issuer,
       audience: this.#config.clientId,
-      jwksUrl: metadata.jwks_uri,
+      // The key set with the ML-DSA keys too, so an application signed with ML-DSA verifies; ES256 keys are in both.
+      jwksUrl: typeof metadata.pq_jwks_uri === "string" ? metadata.pq_jwks_uri : metadata.jwks_uri,
       ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
     });
     const claims = (await this.#verifier.verify(idToken)) as unknown as IdTokenClaims;
