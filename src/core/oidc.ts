@@ -219,17 +219,18 @@ export class OidcClient {
   }
 
   /**
-   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2),
-   * which ends the person's hosted-login session at Qeet ID and comes back to
-   * `postLogoutRedirectUri` when Qeet ID has it registered. `undefined` when
+   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2)
+   * with `client_id`, which ends the person's hosted-login session at Qeet ID
+   * and comes back to `postLogoutRedirectUri` when Qeet ID has it registered.
+   * The session keeps no ID token for `id_token_hint`, and Qeet ID has no
+   * `logout_hint`, so Qeet ID asks the person to confirm. `undefined` when
    * Qeet ID advertises no `end_session_endpoint`.
    */
-  async endSessionUrl(idToken: string, postLogoutRedirectUri: string): Promise<string | undefined> {
+  async endSessionUrl(postLogoutRedirectUri: string): Promise<string | undefined> {
     const endpoint = (await this.metadata()).end_session_endpoint;
     if (typeof endpoint !== "string") return undefined;
     const url = new URL(endpoint);
     url.search = new URLSearchParams({
-      id_token_hint: idToken,
       client_id: this.#config.clientId,
       post_logout_redirect_uri: postLogoutRedirectUri,
     }).toString();

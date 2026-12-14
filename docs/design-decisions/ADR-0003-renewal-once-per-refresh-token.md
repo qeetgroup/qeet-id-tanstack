@@ -21,6 +21,8 @@ request may try again.
 - Qeet ID unreachable keeps the session while its access token still works, and throws
   `SessionUnavailableError` once it doesn't (`503 session_unavailable` from `{base}/session`).
 - A renewed ID token must name the same person, or the session ends and the new grant is revoked.
+- The access token is cached in the process's memory per session; `getAccessToken` renews, through the same
+  shared call, where the process holds none.
 
 ## Why
 
@@ -28,5 +30,7 @@ It is the only way to use rotating refresh tokens from a cookie session without 
 ordinary load. The reuse window answers a request with tokens it would have had a moment later anyway.
 
 **Limit:** the sharing is per process. Across instances, a burst of parallel requests at the moment of
-renewal can still race; the README says to route a person's requests to one instance where that matters.
+renewal can still race, and since the access token lives in one process's memory, so can two instances that
+each hold none. Qeet ID then revokes every token of that person in the app (no grace period); the README says to
+run several instances only with sticky sessions.
 A shared store (Redis, say) would close it, at the cost of a stateful dependency every app would need.

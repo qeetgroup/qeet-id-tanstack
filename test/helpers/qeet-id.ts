@@ -117,6 +117,8 @@ export interface MockQeetId {
   authorize(authorizationUrl: string): string;
   /** Calls to `path`, in order. */
   callsTo(path: string): RecordedCall[];
+  /** Every token the token endpoint issued, newest last. */
+  issued: Array<{ access: string; id: string; refresh: string | undefined }>;
 }
 
 export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise<MockQeetId> {
@@ -239,11 +241,15 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     return token;
   }
 
+  const issued: MockQeetId["issued"] = [];
+
   async function tokenAnswer(nonce?: string): Promise<Response> {
     const refresh = newRefreshToken();
+    const answer = { access: await accessToken(), id: await idToken(nonce), refresh };
+    issued.push(answer);
     return Response.json({
-      access_token: await accessToken(),
-      id_token: await idToken(nonce),
+      access_token: answer.access,
+      id_token: answer.id,
       ...(refresh === undefined ? {} : { refresh_token: refresh }),
       token_type: "Bearer",
       expires_in: state.accessTtl,
@@ -363,6 +369,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
       callback.searchParams.set("iss", ISSUER);
       return callback.toString();
     },
+    issued,
     callsTo(path) {
       return calls.filter((call) => call.path === path);
     },

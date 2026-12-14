@@ -6,6 +6,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **The session cookie keeps no token.** It holds the person's claims from the verified ID token (`sub`, email, name,
+  picture, `organization_id`), the refresh token, and the organisation's name, roles and permissions: about 0.9 KB
+  sealed at ES256, ML-DSA-65 and ML-DSA-87 alike, where ML-DSA tokens made it 14–19 KB. The ID token is verified at
+  sign-in and at renewal, then dropped. Existing sessions read as signed out once: everyone signs in again after the
+  upgrade.
+- **`getAccessToken()` returns the access token from the server's memory**, cached per session until its last minute.
+  Where the instance holds none (another instance, a restart), it renews with the refresh token and sets the rotated one
+  in the cookie; concurrent renewals in one process share one call. Run several instances only with sticky sessions:
+  two instances renewing at once with the same cookie make Qeet ID end every session of that person in the app. Without
+  a refresh token, the access token stays in the cookie.
+- **Signing out uses RP-initiated logout with `client_id`**, without `id_token_hint`: Qeet ID asks the person to confirm
+  before it ends the hosted-login session and returns to the post-logout redirect URI.
+
 ### Added
 
 - **Post-quantum ID tokens.** Where Qeet ID's discovery document names `pq_jwks_uri` (post-quantum tokens on), ID

@@ -10,10 +10,10 @@ import { AUTH_ERROR_PARAMETER, type Session, type SignInErrorCode, safeReturnTo 
 import type { QeetIDConfig } from "./config.js";
 import { clearChunked, deleteCookie, parseCookies, readChunked, serializeCookie, writeChunked } from "./cookies.js";
 import { type SealPurpose, type SealingKey, deriveKeys, pkceChallenge, seal, timingSafeEqual, unseal } from "./crypto.js";
-import { decodeJwtPayload, randomToken } from "./encoding.js";
+import { randomToken } from "./encoding.js";
 import { ConfigurationError, NotSignedInError, SessionUnavailableError } from "./errors.js";
 import { type IdTokenClaims, OidcClient, renewalFailure } from "./oidc.js";
-import { type SignInTransaction, type StoredSession, asSignInTransaction, asStoredSession, toSession } from "./session.js";
+import { type SignInTransaction, type StoredSession, asSignInTransaction, asStoredSession, fromClaims, toSession } from "./session.js";
 
 /** How long a sign-in may take, from the sign-in route to the callback. */
 const SIGN_IN_TTL_SECONDS = 10 * 60;
@@ -23,23 +23,21 @@ export const RENEW_BEFORE_MS: number = 60 * 1000;
 export const DIRECTORY_TTL_MS: number = 5 * 60 * 1000;
 /** A `state` this package made: 32 random bytes, base64url. */
 const STATE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
-
-/** The session tokens, for server code that calls an API with them. Never send them to the browser. */
-export interface SessionTokens {
-  readonly accessToken: string;
-  /** When the access token expires. */
-  readonly accessTokenExpiresAt: Date;
-  /** The ID token Qeet ID issued at sign-in or at the last renewal. */
-  readonly idToken: string;
-}
+/** The most access tokens kept in memory; past it, expired ones go first, then the oldest. */
+const MAX_CACHED_ACCESS_TOKENS = 5000;
 
 /** A request's session, and the cookies the response must set. */
 export interface LoadedSession {
   /** The signed-in person, or `null`. */
   readonly session: Session | null;
-  /** The tokens behind `session`; `null` when signed out. */
-  readonly tokens: SessionTokens | null;
   /** `Set-Cookie` values: a renewed session, or the deletion of one that ended. */
+  readonly cookies: readonly string[];
+}
+
+/** The session's access token, and the cookies a renewal for it needs. Never send the token to the browser. */
+export interface AccessTokenResult {
+  /** `null` when nobody is signed in, or the session has just ended. */
+  readonly accessToken: string | null;
   readonly cookies: readonly string[];
 }
 
@@ -59,12 +57,12 @@ export interface QeetIDAuthOptions {
   logger?: Logger;
 }
 
-const SIGNED_OUT: LoadedSession = Object.freeze({ session: null, tokens: null, cookies: Object.freeze([]) });
+const SIGNED_OUT: LoadedSession = Object.freeze({ session: null, cookies: Object.freeze([]) });
 
 /** A renewal whose new ID token failed verification: the grant is not trusted, and the session ends. */
 class RenewalRejected extends Error {}
 
-/** One application's sign-in and sessions. Create one per process: it caches keys, discovery and renewals. */
+/** One application's sign-in and sessions. Create one per process: it caches keys, discovery, renewals and access tokens. */
 export class QeetIDAuth {
   readonly config: QeetIDConfig;
   readonly oidc: OidcClient;
@@ -75,6 +73,11 @@ export class QeetIDAuth {
   readonly #logger: Logger;
   readonly #keys = new Map<SealPurpose, Promise<SealingKey[]>>();
   readonly #loaded = new WeakMap<Request, Promise<LoadedSession>>();
+  /** Each request's stored session once loaded, renewals included. */
+  readonly #current = new WeakMap<Request, StoredSession>();
+  readonly #tokenRequests = new WeakMap<Request, Promise<AccessTokenResult>>();
+  /** Access tokens by session id, never written anywhere. */
+  readonly #accessTokens = new Map<string, { token: string; expiresAt: number }>();
 
   constructor(config: QeetIDConfig, options: QeetIDAuthOptions = {}) {
     this.config = config;
@@ -168,14 +171,19 @@ export class QeetIDAuth {
     if (typeof claims.nonce !== "string" || !timingSafeEqual(claims.nonce, transaction.nonce)) return fail("invalid_state");
 
     const now = this.#now();
+    const refreshToken = tokens.refresh_token ?? null;
+    const id = randomToken(16);
+    const accessTokenExpiresAt = now + tokens.expires_in * 1000;
+    this.#cacheAccessToken(id, tokens.access_token, accessTokenExpiresAt);
     const stored = await this.#withDirectory(
       this.#withLifetime(
         {
-          v: 1,
-          idToken: tokens.id_token,
-          accessToken: tokens.access_token,
-          accessTokenExpiresAt: now + tokens.expires_in * 1000,
-          refreshToken: tokens.refresh_token ?? null,
+          v: 2,
+          id,
+          ...fromClaims(claims),
+          accessTokenExpiresAt,
+          refreshToken,
+          accessToken: refreshToken === null ? tokens.access_token : null,
           organizationName: null,
           roles: [],
           permissions: [],
@@ -188,6 +196,7 @@ export class QeetIDAuth {
 
     // A session this browser held before (another person, say) ends at Qeet ID too.
     const previous = await this.#readStored(cookies);
+    if (previous) this.#accessTokens.delete(previous.id);
     if (previous?.refreshToken && previous.refreshToken !== stored.refreshToken) await this.#revoke(previous.refreshToken);
 
     return { location: transaction.returnTo, cookies: [...clearSignIn, ...(await this.#write(cookies, stored))] };
@@ -216,11 +225,12 @@ export class QeetIDAuth {
 
   /**
    * Signs out: forgets the session, revokes its refresh token at Qeet ID and
-   * returns where the browser goes next, Qeet ID's sign-out page with the ID
-   * token as the hint, so the hosted-login session ends too, and then
-   * `returnTo` on this site (which must be registered with Qeet ID as a
-   * post-logout redirect URI) or `QEET_ID_POST_SIGN_OUT_REDIRECT_URI`.
-   * Without a session it returns `returnTo` itself, or `/`.
+   * returns where the browser goes next, Qeet ID's sign-out page (RP-initiated
+   * logout with `client_id`; Qeet ID asks the person to confirm), so the
+   * hosted-login session ends too, and then `returnTo` on this site (which
+   * must be registered with Qeet ID as a post-logout redirect URI) or
+   * `QEET_ID_POST_SIGN_OUT_REDIRECT_URI`. Without a session it returns
+   * `returnTo` itself, or `/`.
    */
   async signOut(request: Request, returnTo: unknown): Promise<{ redirectTo: string; cookies: readonly string[] }> {
     const cookies = parseCookies(request.headers.get("cookie"));
@@ -230,15 +240,26 @@ export class QeetIDAuth {
       readChunked(cookies, this.sessionCookie) === undefined ? [] : clearChunked(cookies, this.sessionCookie, this.config.secureCookies);
     if (!stored) return { redirectTo: target ?? "/", cookies: cleared };
 
+    this.#accessTokens.delete(stored.id);
     if (stored.refreshToken) await this.#revoke(stored.refreshToken);
     const postLogout = target === undefined ? this.config.postSignOutRedirectUri : `${this.config.origin}${target}`;
     let endSession: string | undefined;
     try {
-      endSession = await this.oidc.endSessionUrl(stored.idToken, postLogout);
+      endSession = await this.oidc.endSessionUrl(postLogout);
     } catch (error) {
       this.#warn("Qeet ID's discovery document couldn't be read, so only this app's session ended.", error);
     }
     return { redirectTo: endSession ?? target ?? "/", cookies: cleared };
+  }
+
+  /** The access token: cached until its last minute, else renewed (ADR-0003); `SessionUnavailableError` if Qeet ID is down. */
+  getAccessToken(request: Request): Promise<AccessTokenResult> {
+    let result = this.#tokenRequests.get(request);
+    if (!result) {
+      result = this.#accessToken(request);
+      this.#tokenRequests.set(request, result);
+    }
+    return result;
   }
 
   /**
@@ -265,22 +286,26 @@ export class QeetIDAuth {
     if (readChunked(cookies, this.sessionCookie) === undefined) return SIGNED_OUT;
     const ended: LoadedSession = {
       session: null,
-      tokens: null,
       cookies: clearChunked(cookies, this.sessionCookie, this.config.secureCookies),
     };
     const stored = await this.#readStored(cookies);
     const now = this.#now();
-    if (!stored || stored.expiresAt <= now) return ended;
+    if (!stored) return ended;
+    const end = (): LoadedSession => {
+      this.#accessTokens.delete(stored.id);
+      return ended;
+    };
+    if (stored.expiresAt <= now) return end();
 
     let current = stored;
     if (current.accessTokenExpiresAt - now <= RENEW_BEFORE_MS) {
       if (current.refreshToken === null) {
-        if (current.accessTokenExpiresAt <= now) return ended;
+        if (current.accessTokenExpiresAt <= now) return end();
       } else {
         try {
-          current = await this.#renewed(current, await this.oidc.renew(current.refreshToken));
+          current = await this.#renew(current);
         } catch (error) {
-          if (error instanceof RenewalRejected || renewalFailure(error) === "ended") return ended;
+          if (error instanceof RenewalRejected || renewalFailure(error) === "ended") return end();
           if (current.accessTokenExpiresAt <= now) throw new SessionUnavailableError({ cause: error });
           // The access token still works: keep the session, and renew on a later request.
           this.#warn("The session couldn't be renewed yet; it will be tried again.", error);
@@ -290,25 +315,70 @@ export class QeetIDAuth {
     if (this.config.apiKey !== undefined && (current.directoryCheckedAt === null || now - current.directoryCheckedAt >= DIRECTORY_TTL_MS)) {
       current = await this.#withDirectory(current);
     }
-    return {
-      session: toSession(current),
-      tokens: { accessToken: current.accessToken, accessTokenExpiresAt: new Date(current.accessTokenExpiresAt), idToken: current.idToken },
-      cookies: current === stored ? [] : await this.#write(cookies, current),
-    };
+    this.#current.set(request, current);
+    return { session: toSession(current), cookies: current === stored ? [] : await this.#write(cookies, current) };
+  }
+
+  async #accessToken(request: Request): Promise<AccessTokenResult> {
+    const loaded = await this.loadSession(request);
+    const stored = this.#current.get(request);
+    if (!loaded.session || !stored) return { accessToken: null, cookies: [] };
+    const now = this.#now();
+    const cached = this.#accessTokens.get(stored.id);
+    if (cached && cached.expiresAt - now > RENEW_BEFORE_MS) return { accessToken: cached.token, cookies: [] };
+    if (stored.refreshToken === null) return { accessToken: stored.accessToken, cookies: [] };
+    // Another instance, or a restart, has the token: this one renews for its own.
+    const cookies = parseCookies(request.headers.get("cookie"));
+    let renewed: StoredSession;
+    try {
+      renewed = await this.#renew(stored);
+    } catch (error) {
+      if (error instanceof RenewalRejected || renewalFailure(error) === "ended") {
+        this.#accessTokens.delete(stored.id);
+        return { accessToken: null, cookies: clearChunked(cookies, this.sessionCookie, this.config.secureCookies) };
+      }
+      // Qeet ID unreachable: a token in its last minute still works.
+      if (cached && cached.expiresAt > now) return { accessToken: cached.token, cookies: [] };
+      throw new SessionUnavailableError({ cause: error });
+    }
+    this.#current.set(request, renewed);
+    return { accessToken: this.#accessTokens.get(renewed.id)?.token ?? null, cookies: await this.#write(cookies, renewed) };
+  }
+
+  /** Renews with the session's refresh token, caching the new access token. */
+  async #renew(current: StoredSession): Promise<StoredSession> {
+    if (current.refreshToken === null) throw new RenewalRejected("The session has no refresh token.");
+    const tokens = await this.oidc.renew(current.refreshToken);
+    const renewed = await this.#renewed(current, tokens);
+    this.#cacheAccessToken(renewed.id, tokens.access_token, renewed.accessTokenExpiresAt);
+    return renewed;
+  }
+
+  #cacheAccessToken(id: string, token: string, expiresAt: number): void {
+    this.#accessTokens.delete(id);
+    this.#accessTokens.set(id, { token, expiresAt });
+    if (this.#accessTokens.size <= MAX_CACHED_ACCESS_TOKENS) return;
+    const now = this.#now();
+    for (const [key, entry] of this.#accessTokens) if (entry.expiresAt <= now) this.#accessTokens.delete(key);
+    for (const key of this.#accessTokens.keys()) {
+      if (this.#accessTokens.size <= MAX_CACHED_ACCESS_TOKENS) break;
+      this.#accessTokens.delete(key);
+    }
   }
 
   /**
    * The session after a renewal. The new ID token must name the same person
-   * (OpenID Connect Core §12.2); if its signature can't be checked because
-   * Qeet ID's keys are unreachable, the previous one is kept.
+   * (OpenID Connect Core §12.2), whose claims it then updates; if its
+   * signature can't be checked because Qeet ID's keys are unreachable, the
+   * previous claims are kept. The ID token itself is not kept.
    */
   async #renewed(current: StoredSession, tokens: TokenResponse): Promise<StoredSession> {
-    let idToken = current.idToken;
+    let person = { user: current.user, organizationId: current.organizationId };
     if (typeof tokens.id_token === "string") {
       try {
         const claims = await this.oidc.verifyIdToken(tokens.id_token);
-        if (claims.sub !== decodeJwtPayload(current.idToken)?.sub) throw new TypeError("The renewed ID token names another person.");
-        idToken = tokens.id_token;
+        if (claims.sub !== current.user.id) throw new TypeError("The renewed ID token names another person.");
+        person = fromClaims(claims);
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "jwks_unavailable")) {
           // The grant can't be trusted: end it rather than keep a session for the wrong person.
@@ -319,14 +389,15 @@ export class QeetIDAuth {
       }
     }
     const now = this.#now();
+    const refreshToken = tokens.refresh_token ?? null;
     return this.#withLifetime(
       {
         ...current,
-        idToken,
-        accessToken: tokens.access_token,
+        ...person,
         accessTokenExpiresAt: now + tokens.expires_in * 1000,
         // Qeet ID rotates refresh tokens: the old one is spent, so never keep it.
-        refreshToken: tokens.refresh_token ?? null,
+        refreshToken,
+        accessToken: refreshToken === null ? tokens.access_token : null,
       },
       now,
     );
@@ -349,10 +420,9 @@ export class QeetIDAuth {
   async #withDirectory(stored: StoredSession): Promise<StoredSession> {
     if (this.config.apiKey === undefined) return stored;
     const checked = { ...stored, directoryCheckedAt: this.#now() };
-    const claims = decodeJwtPayload(stored.idToken);
-    const organizationId = claims?.organization_id;
-    const userId = claims?.sub;
-    if (typeof organizationId !== "string" || typeof userId !== "string") return checked;
+    const organizationId = stored.organizationId;
+    const userId = stored.user.id;
+    if (organizationId === null) return checked;
     try {
       const [organization, access] = await Promise.all([
         this.oidc.api.organizations.get(organizationId),

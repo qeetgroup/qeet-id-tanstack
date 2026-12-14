@@ -104,6 +104,20 @@ describe("server helpers", () => {
     expect(await helpers.getAccessToken()).toMatch(/^eyJ/);
   });
 
+  it("getAccessToken sets the rotated refresh token's cookie when this process had to renew", async () => {
+    const { jar, signIn, auth, mock } = await setup();
+    await signIn();
+    setQeetIDAuth(new QeetIDAuth(auth.config, { fetch: mock.fetch, logger: {} }));
+    start.request = jar.request("/");
+    expect(await helpers.getAccessToken()).toBe(mock.issued[1]?.access);
+    expect(await helpers.getAccessToken()).toBe(mock.issued[1]?.access);
+    expect(start.headers).toEqual([
+      ["set:Cache-Control", "no-store"],
+      ["append:Set-Cookie", [expect.stringMatching(/^__Host-qeet-id-session=/)]],
+    ]);
+    expect(mock.callsTo("/v1/oauth/token")).toHaveLength(2);
+  });
+
   it("checkPermission asks Qeet ID with the API key", async () => {
     const { jar, signIn } = await setup({ QEET_ID_API_KEY: API_KEY });
     await signIn();
