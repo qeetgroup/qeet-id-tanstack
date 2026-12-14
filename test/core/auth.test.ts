@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { QeetIDAuth } from "../../src/core/auth.js";
 import { loadConfig } from "../../src/core/config.js";
+import { decodeBase64Url, encodeBase64Url, utf8 } from "../../src/core/encoding.js";
 import { ConfigurationError, NotSignedInError, SessionUnavailableError } from "../../src/core/errors.js";
 import {
   API_KEY,
@@ -18,6 +19,29 @@ import {
 } from "../helpers/qeet-id.js";
 
 const MINUTE = 60 * 1000;
+
+function headerOf(token: string | undefined): Record<string, unknown> {
+  return JSON.parse(new TextDecoder().decode(decodeBase64Url(token?.split(".")[0] ?? ""))) as Record<string, unknown>;
+}
+
+function signatureOf(token: string): Uint8Array<ArrayBuffer> {
+  return decodeBase64Url(token.split(".")[2] ?? "") ?? new Uint8Array();
+}
+
+/** `token` with header members replaced, its payload and signature kept, as a forger would. */
+function withHeader(token: string, members: Record<string, unknown>): string {
+  const [, payload, signature] = token.split(".");
+  return `${encodeBase64Url(utf8(JSON.stringify({ ...headerOf(token), ...members })))}.${payload}.${signature}`;
+}
+
+/** `token` re-signed with HS256, keyed with the published public key: the classic algorithm confusion. */
+async function hmacForgery(token: string, publicKey: CryptoKey): Promise<string> {
+  const header = encodeBase64Url(utf8(JSON.stringify({ ...headerOf(token), alg: "HS256" })));
+  const signingInput = `${header}.${token.split(".")[1]}`;
+  const secret = utf8(JSON.stringify(await crypto.subtle.exportKey("jwk", publicKey)));
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return `${signingInput}.${encodeBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8(signingInput))))}`;
+}
 
 async function setup(options: { env?: Record<string, string | undefined>; mock?: MockQeetIdOptions } = {}) {
   const mock = await createMockQeetId(options.mock);
@@ -442,19 +466,275 @@ describe("the session", () => {
   });
 });
 
-describe("the key set", () => {
-  it("verifies ID tokens against pq_jwks_uri when Qeet ID publishes it, the set with the ML-DSA keys too", async () => {
-    const { mock, signIn } = await setup();
-    mock.state.discovery = { pq_jwks_uri: `${BASE_URL}/.well-known/jwks-pq.json` };
-    await signIn();
-    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
-    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(0);
+describe("post-quantum ID tokens", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
-  it("uses jwks_uri when there is no pq_jwks_uri", async () => {
+  it.each(["ML-DSA-65", "ML-DSA-87"] as const)("verify when signed with %s, at sign-in and at renewal", async (alg) => {
+    const { auth, jar, mock, signIn, advance, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = alg;
+    expect((await signIn()).location).toBe("/invoices");
+    const before = await auth.loadSession(jar.request("/"));
+    expect(before.session?.user.id).toBe(PERSON.sub);
+    expect(headerOf(before.tokens?.idToken)).toMatchObject({ alg, kid: (await mock.signingKey(alg)).kid });
+    advance(9.5 * MINUTE);
+    const renewed = await auth.loadSession(jar.request("/"));
+    expect(renewed.session?.user.id).toBe(PERSON.sub);
+    expect(renewed.tokens?.idToken).not.toBe(before.tokens?.idToken);
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it("read pq_jwks_uri beside jwks_uri when discovery has it; ES256 still verifies", async () => {
     const { mock, signIn } = await setup();
-    await signIn();
+    mock.state.postQuantum = true;
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
     expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
+  });
+
+  it("aren't needed with post-quantum off: ES256 against jwks.json, without a warning", async () => {
+    const { mock, signIn, warnings } = await setup();
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(0);
+    expect(warnings).toEqual([]);
+  });
+
+  it("are refused without pq_jwks_uri: their keys are never in jwks.json", async () => {
+    const { mock, signIn, warnings } = await setup();
+    mock.state.signingAlg = "ML-DSA-65";
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(warnings[0]?.[1]).toMatchObject({ error: "TokenVerificationError", code: "unsupported_algorithm" });
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(0);
+  });
+
+  it("leave ES256 working when jwks-pq.json answers 404, post-quantum just turned off", async () => {
+    const { mock, signIn, warnings } = await setup();
+    mock.state.discovery = { pq_jwks_uri: `${BASE_URL}/.well-known/jwks-pq.json` };
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each([
+    ["on another origin than jwks_uri", "https://keys.evil.example/.well-known/jwks-pq.json"],
+    ["over plain http", `${BASE_URL.replace("https:", "http:")}/.well-known/jwks-pq.json`],
+  ])("refuse a pq_jwks_uri %s: ES256 alone, and a warning", async (_, pqJwksUri) => {
+    const { mock, signIn, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.discovery = { pq_jwks_uri: pqJwksUri };
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
+    expect(mock.calls.some((call) => call.path === "/.well-known/jwks-pq.json")).toBe(false);
+    expect(warnings).toEqual([[expect.stringMatching(/pq_jwks_uri isn't https on jwks_uri's origin/), undefined]]);
+    mock.state.signingAlg = "ML-DSA-65";
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+  });
+
+  it("follow post-quantum being turned on, then off, at the next discovery", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn, warnings } = await setup();
+    await signIn();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-87";
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    mock.state.postQuantum = false;
+    mock.state.signingAlg = "ES256";
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(3);
+    expect(warnings).toEqual([]);
+  });
+
+  it("verify a key published after the keys were fetched: an unknown kid fetches them once more", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.unpublished.add((await mock.signingKey("ML-DSA-65")).kid);
+    await signIn();
+    mock.state.unpublished.clear();
+    mock.state.signingAlg = "ML-DSA-65";
+    vi.setSystemTime(Date.now() + MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+  });
+
+  it("stop verifying a key retired early once the cache window ends", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-65";
+    await signIn();
+    mock.state.unpublished.add((await mock.signingKey("ML-DSA-65")).kid);
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(warnings.at(-1)?.[1]).toMatchObject({ code: "unknown_key" });
+  });
+
+  it("refuse an unknown kid after one refresh, and refresh again only after a pause", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn, warnings } = await setup();
+    mock.state.postQuantum = true;
+    await signIn();
+    vi.setSystemTime(Date.now() + MINUTE);
+    mock.state.tamper = (token) => withHeader(token, { kid: "kid-nobody-published" });
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(warnings.at(-1)?.[1]).toMatchObject({ code: "unknown_key" });
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+    // Made-up kids straight after can't make it fetch again.
+    mock.state.tamper = (token) => withHeader(token, { kid: "another-made-up-kid" });
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+    vi.setSystemTime(Date.now() + MINUTE);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(3);
+  });
+
+  it("cache the keys for the key set's max-age, and discovery too, never more than an hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-65";
+    mock.state.keySetCacheControl = "max-age=86400";
+    await signIn();
+    vi.setSystemTime(Date.now() + 30 * MINUTE);
+    await signIn();
+    expect(mock.callsTo("/.well-known/openid-configuration")).toHaveLength(1);
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 31 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/openid-configuration")).toHaveLength(2);
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+  });
+
+  it("cache the keys for five minutes when the key set names no max-age", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-87";
+    mock.state.keySetCacheControl = undefined;
+    await signIn();
+    vi.setSystemTime(Date.now() + 4 * MINUTE);
+    await signIn();
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 2 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+  });
+
+  it.each(["max-age=0", "no-store"])("cache the keys for at least 30 seconds, even with %s", async (cacheControl) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-65";
+    mock.state.keySetCacheControl = cacheControl;
+    await signIn();
+    vi.setSystemTime(Date.now() + 20 * 1000);
+    await signIn();
+    await signIn();
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 11 * 1000);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(mock.callsTo("/.well-known/jwks-pq.json")).toHaveLength(2);
+  });
+
+  it("stop using keys an hour after they were fetched, when they can't be fetched again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { mock, signIn, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-65";
+    mock.state.keySetCacheControl = "max-age=600";
+    await signIn();
+    mock.state.keySetsDown = true;
+    // Past max-age, the held keys still verify while the key sets can't be fetched.
+    vi.setSystemTime(Date.now() + 30 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    vi.setSystemTime(Date.now() + 31 * MINUTE);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(warnings.at(-1)?.[1]).toMatchObject({ code: "jwks_unavailable" });
+  });
+
+  it.each([
+    ["none", async (token: string) => `${withHeader(token, { alg: "none" }).split(".").slice(0, 2).join(".")}.`],
+    ["HS256 keyed with the public key", hmacForgery],
+    ["ML-DSA-87 on the ML-DSA-65 key", async (token: string) => withHeader(token, { alg: "ML-DSA-87" })],
+    ["ES256 on the ML-DSA-65 key", async (token: string) => withHeader(token, { alg: "ES256" })],
+  ])("refuse a wrong algorithm: %s", async (_, forge) => {
+    const { mock, signIn, jar, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-65";
+    const { publicKey } = (await mock.signingKey("ML-DSA-65")).keys;
+    mock.state.tamper = (token) => forge(token, publicKey);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(jar.cookies.has("__Host-qeet-id-session")).toBe(false);
+    expect(warnings.at(-1)?.[1]).toMatchObject({ error: "TokenVerificationError", code: "unsupported_algorithm" });
+  });
+
+  it.each(["ML-DSA-65", "ML-DSA-87"] as const)("refuse a forged %s signature", async (alg) => {
+    const { mock, signIn, jar, warnings } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = alg;
+    mock.state.tamper = (token) => {
+      const signature = signatureOf(token);
+      signature[100] = (signature[100] ?? 0) ^ 1;
+      return `${token.split(".").slice(0, 2).join(".")}.${encodeBase64Url(signature)}`;
+    };
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    mock.state.tamper = undefined;
+    mock.state.wrongKey = (await crypto.subtle.generateKey({ name: alg }, true, ["sign", "verify"])) as CryptoKeyPair;
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(jar.cookies.has("__Host-qeet-id-session")).toBe(false);
+    expect(warnings.map(([, context]) => context)).toEqual([
+      expect.objectContaining({ code: "invalid_signature" }),
+      expect.objectContaining({ code: "invalid_signature" }),
+    ]);
+  });
+
+  it("are refused, saying why, where Web Crypto has no ML-DSA; ES256 still verifies there", async () => {
+    const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+    vi.spyOn(crypto.subtle, "importKey").mockImplementation(((...args: Parameters<typeof importKey>) => {
+      const algorithm = args[2];
+      const name = typeof algorithm === "string" ? algorithm : algorithm.name;
+      if (name.startsWith("ML-DSA")) return Promise.reject(new DOMException("Unrecognized algorithm name", "NotSupportedError"));
+      return importKey(...args);
+    }) as typeof importKey);
+    const { auth, jar, mock, signIn, advance, warnings } = await setup();
+    mock.state.postQuantum = true;
+    expect((await signIn()).location).toBe("/invoices");
+    mock.state.signingAlg = "ML-DSA-65";
+    // A session renewed with an ML-DSA ID token ends, and the grant with it.
+    advance(9.5 * MINUTE);
+    expect((await auth.loadSession(jar.request("/"))).session).toBeNull();
+    expect(mock.callsTo("/oauth/revoke")).toHaveLength(1);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    const refused = {
+      error: "TokenVerificationError",
+      code: "unsupported_algorithm",
+      reason: expect.stringMatching(/can't verify ML-DSA-65/),
+    };
+    expect(warnings).toEqual([
+      ["The renewed ID token failed verification, so the session ended.", refused],
+      ["The sign-in couldn't be completed.", refused],
+    ]);
+  });
+
+  it("fit the session cookie when ML-DSA-87 signs both tokens", async () => {
+    const { auth, jar, mock, signIn } = await setup();
+    mock.state.postQuantum = true;
+    mock.state.signingAlg = "ML-DSA-87";
+    await signIn();
+    expect((await auth.loadSession(jar.request("/"))).session?.user.id).toBe(PERSON.sub);
+    // About 18.7 KB in five chunks, against 2.4 KB in one with ES256.
+    expect([...jar.cookies.keys()]).toEqual([0, 1, 2, 3, 4].map((chunk) => `__Host-qeet-id-session.${chunk}`));
+    expect(jar.header().length).toBeLessThan(20_000);
   });
 });
 

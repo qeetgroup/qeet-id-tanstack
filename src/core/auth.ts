@@ -5,7 +5,7 @@
  * it is the same code under TanStack Start, in tests and anywhere else.
  */
 
-import type { Logger, TokenResponse } from "@qeet-id/node";
+import { type Logger, type TokenResponse, TokenVerificationError } from "@qeet-id/node";
 import { AUTH_ERROR_PARAMETER, type Session, type SignInErrorCode, safeReturnTo } from "../contract.js";
 import type { QeetIDConfig } from "./config.js";
 import { clearChunked, deleteCookie, parseCookies, readChunked, serializeCookie, writeChunked } from "./cookies.js";
@@ -312,6 +312,7 @@ export class QeetIDAuth {
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "jwks_unavailable")) {
           // The grant can't be trusted: end it rather than keep a session for the wrong person.
+          this.#warn("The renewed ID token failed verification, so the session ended.", error);
           if (tokens.refresh_token) await this.#revoke(tokens.refresh_token);
           throw new RenewalRejected("The renewed ID token failed verification.", { cause: error });
         }
@@ -420,6 +421,8 @@ export class QeetIDAuth {
   #warn(message: string, error: unknown): void {
     const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : undefined;
     const name = error instanceof Error ? error.name : typeof error;
-    this.#logger.warn?.(message, code === undefined ? { error: name } : { error: name, code });
+    // The verifier's reason is fixed text, never the token.
+    const reason = error instanceof TokenVerificationError ? { reason: error.message } : {};
+    this.#logger.warn?.(message, code === undefined ? { error: name } : { error: name, code, ...reason });
   }
 }

@@ -61,6 +61,7 @@ export class OidcClient {
   readonly api: QeetID;
   readonly #config: QeetIDConfig;
   readonly #fetch: typeof fetch | undefined;
+  readonly #logger: Logger | undefined;
   readonly #now: () => number;
   #metadata: { document: DiscoveryDocument; fetchedAt: number } | undefined;
   #loading: Promise<DiscoveryDocument> | undefined;
@@ -70,6 +71,7 @@ export class OidcClient {
   constructor(config: QeetIDConfig, options: OidcClientOptions = {}) {
     this.#config = config;
     this.#fetch = options.fetch;
+    this.#logger = options.logger;
     this.#now = options.now ?? Date.now;
     this.api = new QeetID({
       baseUrl: config.baseUrl,
@@ -93,7 +95,17 @@ export class OidcClient {
         if (typeof document.authorization_endpoint !== "string" || typeof document.jwks_uri !== "string") {
           throw new TypeError("Qeet ID's discovery document has no authorization endpoint or JWKS.");
         }
-        if (this.#metadata?.document.issuer !== document.issuer || this.#metadata?.document.jwks_uri !== document.jwks_uri) {
+        if (document.pq_jwks_uri !== undefined && pqKeySetUrl(document) === undefined) {
+          this.#logger?.warn?.("Qeet ID's pq_jwks_uri isn't https on jwks_uri's origin, so ML-DSA ID tokens are refused.");
+        }
+        // A new issuer or key set needs a new verifier.
+        const previous = this.#metadata?.document;
+        if (
+          !previous ||
+          previous.issuer !== document.issuer ||
+          previous.jwks_uri !== document.jwks_uri ||
+          pqKeySetUrl(previous) !== pqKeySetUrl(document)
+        ) {
           this.#verifier = undefined;
         }
         this.#metadata = { document, fetchedAt: this.#now() };
@@ -141,17 +153,19 @@ export class OidcClient {
   }
 
   /**
-   * Verifies an ID token: its ES256 signature against Qeet ID's keys, `iss`,
-   * `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
+   * Verifies an ID token: its ES256 or ML-DSA signature against Qeet ID's keys,
+   * `iss`, `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
    * §3.1.3.7). The caller checks `nonce` at sign-in and `sub` at renewal.
    */
   async verifyIdToken(idToken: string): Promise<IdTokenClaims> {
     const metadata = await this.metadata();
+    const pqJwksUrl = pqKeySetUrl(metadata);
     this.#verifier ??= new TokenVerifier({
       issuer: metadata.issuer,
       audience: this.#config.clientId,
-      // The key set with the ML-DSA keys too, so an application signed with ML-DSA verifies; ES256 keys are in both.
-      jwksUrl: typeof metadata.pq_jwks_uri === "string" ? metadata.pq_jwks_uri : metadata.jwks_uri,
+      jwksUrl: metadata.jwks_uri,
+      // ML-DSA only where Qeet ID has post-quantum tokens on.
+      ...(pqJwksUrl === undefined ? {} : { postQuantum: true, pqJwksUrl }),
       ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
     });
     const claims = (await this.#verifier.verify(idToken)) as unknown as IdTokenClaims;
@@ -214,6 +228,14 @@ export class OidcClient {
     }).toString();
     return url.toString();
   }
+}
+
+/** Discovery's `pq_jwks_uri`, the ML-DSA key set, when it is https on `jwks_uri`'s origin. */
+function pqKeySetUrl(document: DiscoveryDocument): string | undefined {
+  const pq = document.pq_jwks_uri;
+  if (typeof pq !== "string" || !URL.canParse(pq) || !URL.canParse(document.jwks_uri)) return undefined;
+  const url = new URL(pq);
+  return url.protocol === "https:" && url.origin === new URL(document.jwks_uri).origin ? pq : undefined;
 }
 
 /**

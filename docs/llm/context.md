@@ -41,7 +41,8 @@ browser ──POST /auth/sign-out──▶ revoke refresh token, clear cookie, {
 | `__Host-qeet-id-signin.<state>` | state, nonce, PKCE verifier, return path | 10 minutes, deleted at the callback |
 
 Sealed as JWE `dir`/`A256GCM`; keys by HKDF per secret and purpose. Without https (localhost), no `__Host-`
-and no `Secure`. A typical session is about 2.4 KB sealed.
+and no `Secure`. A typical session is about 2.4 KB sealed; with ML-DSA tokens, about 14 KB (ML-DSA-65) or
+18.7 KB (ML-DSA-87).
 
 ## Server facts relied on (qeet-id-server, fix/server-release-1.0)
 
@@ -50,6 +51,7 @@ and no `Secure`. A typical session is about 2.4 KB sealed.
 | Discovery: authorize `/v1/oauth/authorize`, token `/v1/oauth/token`, revoke `/oauth/revoke`, end-session `/v1/oauth/logout`, JWKS; `authorization_response_iss_parameter_supported`, S256 only | `internal/federation/oidc/discovery.go` |
 | PKCE S256 required; `nonce` echoed in the ID token; `iss` on the authorization response | `internal/federation/oidc/http_authorize.go`, `authorize.go` |
 | ID token: ES256, `iss`, `sub`, `aud` = client id, `exp`, `iat`, `organization_id`, `nonce`, `auth_time`, `sid`, scope claims | `internal/federation/oidc/token.go` (`signIDToken`), `userinfo.go` |
+| Post-quantum (`feat/pq-tokens-crypto-policy`): an application's ID and access tokens can be ML-DSA-65 or ML-DSA-87 (RFC 9964, `{"kty":"AKP","alg","pub"}`). Only with post-quantum on does discovery name `pq_jwks_uri` (`/.well-known/jwks-pq.json`: every key, AKP too, same origin as `jwks_uri`); off, it answers 404. `jwks.json` stays EC/RSA. Both send `max-age=3600` | `internal/federation/oidc/discovery.go`, `internal/platform/crypto/tokens/keys.go` (`JWKS`, `PQJWKS`) |
 | Refresh rotates; a spent refresh token revokes the whole grant; a renewed ID token keeps `sid`/`auth_time`, no `nonce` | `internal/federation/oidc/token.go` (`RefreshToken`, `handleRefreshReuse`) |
 | A refresh token comes only with the `refresh_token` grant; with `offline_access` registered, only when granted | `internal/federation/oidc/authorize.go` (`issuesRefreshToken`) |
 | An application's code is always for its own organisation | `internal/federation/oidc/authorize.go` (`AuthorizeInLoginSession`) |
@@ -60,7 +62,7 @@ and no `Secure`. A typical session is about 2.4 KB sealed.
 ## Testing
 
 `test/` with vitest: crypto, cookies and config; the flows against `test/helpers/qeet-id.ts` (a mock Qeet ID
-with a real ES256 key, refresh rotation and reuse detection); the routes request-in, response-out; the
+with real ES256 and ML-DSA keys, both key sets, refresh rotation and reuse detection); the routes request-in, response-out; the
 TanStack layer with Start's request helpers mocked. No test calls a real server.
 
 ## Known constraints
@@ -68,6 +70,9 @@ TanStack layer with Start's request helpers mocked. No test calls a real server.
 - Renewals are shared per process (ADR-0003).
 - Back-channel logout isn't received: a cookie session has no server-side store to end. A Qeet ID sign-out
   revokes the grant, so the session ends at its next renewal.
+- ML-DSA ID tokens verify only where Web Crypto has ML-DSA: Node.js 24.7 or later, or Bun (checked with 1.4.3). Elsewhere they are
+  refused (`unsupported_algorithm`, the reason logged). Their sessions take 14–19 KB of cookies, over Node's
+  default 16 KB request-header limit with ML-DSA-87.
 
 ## Documentation authority
 

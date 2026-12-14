@@ -2,8 +2,8 @@
  * A stand-in for Qeet ID, as a `fetch` function: discovery, JWKS, the
  * token endpoint (authorization_code and refresh_token with rotation and
  * reuse detection, as the server does), revocation, and the management API
- * lookups. ID tokens are signed with a real ES256 key. Nothing leaves the
- * process.
+ * lookups. Tokens are signed with real keys: ES256, or ML-DSA-65/87 for an
+ * application Qeet ID signs with ML-DSA. Nothing leaves the process.
  */
 
 import { encodeBase64Url, utf8 } from "../../src/core/encoding.js";
@@ -25,6 +25,16 @@ export const PERSON: Readonly<Record<"sub" | "organization_id" | "email" | "name
     name: "Meera Iyer",
     picture: "https://cdn.brightleaffoods.in/people/meera.png",
   });
+
+/** What Qeet ID signs an application's tokens with. */
+export type SigningAlg = "ES256" | "ML-DSA-65" | "ML-DSA-87";
+
+/** A published signing key. */
+export interface SigningKey {
+  kid: string;
+  alg: SigningAlg;
+  keys: CryptoKeyPair;
+}
 
 export interface RecordedCall {
   method: string;
@@ -60,6 +70,8 @@ export interface MockQeetIdState {
   refreshTokens: boolean;
   /** Every request fails as if the network were down. */
   down: boolean;
+  /** Only the key sets fail, as if the network were down. */
+  keySetsDown: boolean;
   /** The token endpoint answers this OAuth error. */
   tokenError: string | undefined;
   /** The token endpoint answers 503. */
@@ -72,6 +84,16 @@ export interface MockQeetIdState {
   idTokenClaims: Record<string, unknown>;
   /** Signs the next ID tokens with another key. */
   wrongKey: CryptoKeyPair | undefined;
+  /** What the application's ID and access tokens are signed with. Default ES256. */
+  signingAlg: SigningAlg;
+  /** Post-quantum signing is on: discovery has `pq_jwks_uri`, and jwks-pq.json serves every key. Default false. */
+  postQuantum: boolean;
+  /** Kids left out of both key sets: a key not yet published, or retired. */
+  unpublished: Set<string>;
+  /** The key sets' Cache-Control; undefined sends none. Default `max-age=3600`, as Qeet ID sends. */
+  keySetCacheControl: string | undefined;
+  /** Rewrites the next ID tokens after signing, to forge or tamper with them. */
+  tamper: ((idToken: string) => string | Promise<string>) | undefined;
   /** Added to the discovery document. */
   discovery: Record<string, unknown>;
   organizationName: string;
@@ -86,6 +108,8 @@ export interface MockQeetId {
   calls: RecordedCall[];
   grants: Map<string, RefreshGrant>;
   signJwt(claims: Record<string, unknown>, signingKeys?: CryptoKeyPair): Promise<string>;
+  /** The key Qeet ID signs with for `alg`. */
+  signingKey(alg: SigningAlg): Promise<SigningKey>;
   idToken(nonce?: string): Promise<string>;
   /** Changes who signs in from now on. */
   setPerson(next: Record<string, unknown>): void;
@@ -97,8 +121,9 @@ export interface MockQeetId {
 
 export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise<MockQeetId> {
   const keys = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
-  const publicJwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
-  const kid = "test-signing-key";
+  const ecKey: SigningKey = { kid: "test-signing-key", alg: "ES256", keys };
+  // Made on first use, so the ES256 tests run where Web Crypto has no ML-DSA.
+  const mlDsaKeys = new Map<SigningAlg, Promise<SigningKey>>();
   const authorizations = new Map<string, Authorization>();
   const grants = new Map<string, RefreshGrant>();
   const calls: RecordedCall[] = [];
@@ -110,12 +135,18 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     accessTtl: options.accessTtl ?? 600,
     refreshTokens: options.refreshTokens ?? true,
     down: false,
+    keySetsDown: false,
     tokenError: undefined,
     tokenUnavailable: false,
     managementUnavailable: false,
     tokenGate: undefined,
     idTokenClaims: {},
     wrongKey: undefined,
+    signingAlg: "ES256",
+    postQuantum: false,
+    unpublished: new Set(),
+    keySetCacheControl: "max-age=3600",
+    tamper: undefined,
     discovery: {},
     organizationName: "Brightleaf Foods",
     permissions: ["invoice.approve", "invoice.read"],
@@ -127,16 +158,46 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     allowed: true,
   };
 
-  async function signJwt(claims: Record<string, unknown>, signingKeys: CryptoKeyPair = keys): Promise<string> {
-    const header = encodeBase64Url(utf8(JSON.stringify({ alg: "ES256", kid, typ: "JWT" })));
+  function signingKey(alg: SigningAlg): Promise<SigningKey> {
+    if (alg === "ES256") return Promise.resolve(ecKey);
+    let key = mlDsaKeys.get(alg);
+    if (!key) {
+      key = (crypto.subtle.generateKey({ name: alg }, true, ["sign", "verify"]) as Promise<CryptoKeyPair>).then((pair) => ({
+        kid: `test-${alg.toLowerCase()}-key`,
+        alg,
+        keys: pair,
+      }));
+      mlDsaKeys.set(alg, key);
+    }
+    return key;
+  }
+
+  /** Signs with the application's algorithm, or with `signingKeys` under its kid, as a forger would. */
+  async function signJwt(claims: Record<string, unknown>, signingKeys?: CryptoKeyPair): Promise<string> {
+    const key = await signingKey(state.signingAlg);
+    const header = encodeBase64Url(utf8(JSON.stringify({ alg: key.alg, kid: key.kid, typ: "JWT" })));
     const payload = encodeBase64Url(utf8(JSON.stringify(claims)));
-    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKeys.privateKey, utf8(`${header}.${payload}`));
+    const params = key.alg === "ES256" ? { name: "ECDSA", hash: "SHA-256" } : { name: key.alg };
+    const signature = await crypto.subtle.sign(params, (signingKeys ?? key.keys).privateKey, utf8(`${header}.${payload}`));
     return `${header}.${payload}.${encodeBase64Url(new Uint8Array(signature))}`;
+  }
+
+  /** A key set as Qeet ID publishes it: `kty`, the key's members, `use`, `alg` and `kid`. */
+  async function keySet(postQuantum: boolean): Promise<Response> {
+    const published = postQuantum ? [ecKey, await signingKey("ML-DSA-65"), await signingKey("ML-DSA-87")] : [ecKey];
+    const jwks = [];
+    for (const key of published.filter(({ kid }) => !state.unpublished.has(kid))) {
+      // An ML-DSA key exports as AKP, its public key in pub (RFC 9964).
+      const { kty, crv, x, y, pub } = (await crypto.subtle.exportKey("jwk", key.keys.publicKey)) as JsonWebKey & { pub?: string };
+      jwks.push({ kty, ...(kty === "EC" ? { crv, x, y } : { pub }), use: "sig", alg: key.alg, kid: key.kid });
+    }
+    const cacheControl = state.keySetCacheControl;
+    return Response.json({ keys: jwks }, cacheControl === undefined ? {} : { headers: { "cache-control": cacheControl } });
   }
 
   async function idToken(nonce?: string): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
-    return signJwt(
+    const token = await signJwt(
       {
         iss: ISSUER,
         aud: CLIENT_ID,
@@ -150,6 +211,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
       },
       state.wrongKey,
     );
+    return state.tamper ? state.tamper(token) : token;
   }
 
   async function accessToken(): Promise<string> {
@@ -227,7 +289,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
       call.form = Object.fromEntries(new URLSearchParams(await request.text()));
     }
     calls.push(call);
-    if (state.down) throw new TypeError("fetch failed");
+    if (state.down || (state.keySetsDown && url.pathname.startsWith("/.well-known/jwks"))) throw new TypeError("fetch failed");
     if (url.origin !== BASE_URL) return new Response("not found", { status: 404 });
     const managementAuthorized = request.headers.get("authorization") === `ApiKey ${API_KEY}`;
 
@@ -242,12 +304,13 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
         end_session_endpoint: `${BASE_URL}/v1/oauth/logout`,
         code_challenge_methods_supported: ["S256"],
         authorization_response_iss_parameter_supported: true,
+        ...(state.postQuantum ? { pq_jwks_uri: `${BASE_URL}/.well-known/jwks-pq.json` } : {}),
         ...state.discovery,
       });
     }
-    if (request.method === "GET" && (url.pathname === "/.well-known/jwks.json" || url.pathname === "/.well-known/jwks-pq.json")) {
-      return Response.json({ keys: [{ ...publicJwk, kid, use: "sig", alg: "ES256" }] });
-    }
+    // jwks.json holds EC and RSA keys only; jwks-pq.json every key, and only with post-quantum on.
+    if (request.method === "GET" && url.pathname === "/.well-known/jwks.json") return keySet(false);
+    if (request.method === "GET" && url.pathname === "/.well-known/jwks-pq.json" && state.postQuantum) return keySet(true);
     if (request.method === "POST" && url.pathname === "/v1/oauth/token") return tokenEndpoint(call.form ?? {});
     if (request.method === "POST" && url.pathname === "/oauth/revoke") {
       const grant = grants.get(call.form?.token ?? "");
@@ -276,6 +339,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     calls,
     grants,
     signJwt,
+    signingKey,
     idToken,
     setPerson(next) {
       person = { ...next };

@@ -79,11 +79,13 @@ sequenceDiagram
 ```
 
 At the callback the app checks the `state` against the sign-in cookie, the `iss` against the issuer (RFC 9207) and the ID
-token's ES256 signature, issuer, audience, expiry and `nonce`, then seals the tokens into the session cookie.
+token's signature (ES256, or ML-DSA: see [Post-quantum ID tokens](#-post-quantum-id-tokens)), issuer, audience, expiry and
+`nonce`, then seals the tokens into the session cookie.
 
 ## 📥 Install
 
-Node.js 22.12 or later, TanStack Start 1.169 or later, React 19.
+Node.js 22.12 or later (24.7 or later, or Bun, for [ML-DSA ID tokens](#-post-quantum-id-tokens)), TanStack Start 1.169 or
+later, React 19.
 
 ```sh
 bun add @qeet-id/tanstack @qeet-id/react @qeet-id/node
@@ -325,7 +327,7 @@ end at their next renewal, within ten minutes.
 | | |
 |:--|:--|
 | 🍪 **Cookies** | `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`, the `__Host-` prefix; sealed as a JWE (`dir`, `A256GCM`) with a key derived per secret and purpose by HKDF |
-| 🧾 **Tokens** | Never in the browser, never in the session JSON, never in a log. A typical session seals to about 2.4 KB, one cookie; a long permission list is split into chunks |
+| 🧾 **Tokens** | Never in the browser, never in the session JSON, never in a log. A typical session seals to about 2.4 KB, one cookie; a long permission list, or ML-DSA tokens, are split into chunks |
 | 🧱 **CSRF** | POSTs need `X-Qeet-ID-Request: 1`, and are refused with `Sec-Fetch-Site: cross-site` or another `Origin`. No state changes on GET |
 | ↩️ **Redirects** | Every `returnTo` must be a path on your site; `//host`, `/\host`, other origins and schemes become `/` |
 | 🔁 **Renewal** | Requests carrying the same refresh token share one renewal for a minute: Qeet ID ends the whole grant when a spent refresh token comes back |
@@ -334,6 +336,21 @@ end at their next renewal, within ten minutes.
 Sessions live in the cookie, so instances need only the same `QEET_ID_COOKIE_SECRET`. Renewals are shared within one
 process; across instances, a burst of parallel requests at the moment of renewal can still race, and Qeet ID then ends
 the session. Route a person's requests to one instance (sticky sessions) where that matters.
+
+## 🧬 Post-quantum ID tokens
+
+Qeet ID can sign an application's tokens with ML-DSA-65 or ML-DSA-87 (FIPS 204, RFC 9964) instead of ES256. Nothing
+to configure: where Qeet ID has post-quantum tokens on, its discovery document names `pq_jwks_uri`, and ID tokens are
+verified against those keys as well as `jwks_uri`'s. Without it, ES256 alone, as before.
+
+| | |
+|:--|:--|
+| 🔑 **Keys** | From the discovery document of `QEET_ID_BASE_URL`, never from the token. A `pq_jwks_uri` that isn't https on `jwks_uri`'s origin is refused (logged): ES256 alone. Each key verifies only its own algorithm, so `none`, HMAC and algorithm confusion are refused |
+| ⏱️ **Caching** | Keys for the key set's `max-age`, held between 30 seconds and an hour (five minutes without one); discovery for an hour. An unknown `kid` fetches the keys again at most every 30 seconds. While Qeet ID's keys can't be fetched, those in hand verify for an hour after they were fetched |
+| 🖥️ **Runtimes** | ML-DSA needs Web Crypto with ML-DSA: Node.js 24.7 or later (it warns once that the feature is experimental) or Bun (checked with 1.4.3). Not Node.js 22 or 24.0–24.6; Deno and Cloudflare Workers aren't checked. Elsewhere an ML-DSA ID token is refused with `unsupported_algorithm` and the reason in the log: the sign-in returns `authError=session_unavailable`, and a session renewed with one ends. ES256 works everywhere |
+| 🍪 **Cookie size** | Qeet ID signs the access token with the same algorithm, and ML-DSA signatures are large: a session takes about 14 KB of cookies with ML-DSA-65 (four) or 18.7 KB with ML-DSA-87 (five), against 2.4 KB with ES256. Node.js refuses request headers over 16 KB by default (`--max-http-header-size`), and proxies have limits of their own: raise them before choosing ML-DSA-87 |
+
+It needs `@qeet-id/node` with ML-DSA support (`postQuantum` and `pqJwksUrl`).
 
 ## 🚨 Errors
 
