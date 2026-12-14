@@ -58,7 +58,7 @@ minute, and `getAccessToken` renews where an instance holds none.
 | An application's code is always for its own organisation | `internal/federation/oidc/authorize.go` (`AuthorizeInLoginSession`) |
 | Application tokens are refused everywhere but userinfo | `internal/bootstrap/router.go` (`RefuseApplicationTokens`), `permissions.go` (`ApplicationTokenRoutes`) |
 | Logout takes `client_id`, `post_logout_redirect_uri`, `state`, `id_token_hint`; no `logout_hint`. Without `id_token_hint` the person confirms on `{login}/sign-out` (this package's case); an unregistered `post_logout_redirect_uri` lands on the hosted signed-out page | `internal/federation/oidc/logout.go` (`endSession`) |
-| A spent refresh token presented again revokes every token of the (client, user), with no grace period | `internal/federation/oidc/refresh.go` (`renewableToken`, `handleRefreshReuse`) |
+| A spent refresh token presented again revokes every token of the (client, user). Approved, while `PQ_TOKENS_ENABLED` is on: a 30 s grace window in which a just-rotated one gets the same new tokens instead | `internal/federation/oidc/refresh.go` (`renewableToken`, `handleRefreshReuse`) |
 | Access tokens 10 minutes, refresh tokens 168 hours (7 days) unused by default, restarted at each renewal | `internal/platform/config/config.go` |
 
 ## Testing
@@ -69,8 +69,9 @@ TanStack layer with Start's request helpers mocked. No test calls a real server.
 
 ## Known constraints
 
-- Renewals and access tokens are per process (ADR-0003): across instances without sticky sessions, two renewals with
-  one cookie end every session of that person in the app.
+- Renewals and access tokens are per process (ADR-0003). Across instances, two renewals with one cookie are safe
+  within Qeet ID's 30 s grace window (on with post-quantum tokens); without it, they end every session of that person
+  in the app, so sticky sessions are needed.
 - Back-channel logout isn't received: a cookie session has no server-side store to end. A Qeet ID sign-out
   revokes the grant, so the session ends at its next renewal.
 - ML-DSA ID tokens verify only where Web Crypto has ML-DSA: Node.js 24.7 or later, or Bun (checked with 1.4.3). Elsewhere they are

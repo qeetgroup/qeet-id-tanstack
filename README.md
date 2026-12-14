@@ -332,15 +332,18 @@ end at their next renewal, within ten minutes.
 | 🧾 **Tokens** | Never in the browser, never in the session JSON, never in a log. The cookie keeps the person's verified claims and the refresh token, about 0.9 KB sealed whatever the signing algorithm (a long permission list is split into chunks); the ID token is dropped once verified; the access token stays in server memory, at most 5,000 sessions per process. Without a refresh token, which couldn't fetch another, the access token stays in the cookie |
 | 🧱 **CSRF** | POSTs need `X-Qeet-ID-Request: 1`, and are refused with `Sec-Fetch-Site: cross-site` or another `Origin`. No state changes on GET |
 | ↩️ **Redirects** | Every `returnTo` must be a path on your site; `//host`, `/\host`, other origins and schemes become `/` |
-| 🔁 **Renewal** | Requests carrying the same refresh token share one renewal for a minute: Qeet ID ends the whole grant when a spent refresh token comes back |
+| 🔁 **Renewal** | Requests carrying the same refresh token share one renewal for a minute: Qeet ID ends the whole grant when a spent refresh token comes back (after its 30-second grace window, where it has one) |
 | 🗄️ **Caching** | Session routes, and pages rendered with the session, are `Cache-Control: no-store` |
 
 Sessions live in the cookie, so instances need only the same `QEET_ID_COOKIE_SECRET`. Access tokens and renewals are
 per process: an instance that holds no access token for a session renews to get one, and that rotates the refresh token.
-Qeet ID treats a spent refresh token presented again as theft and ends every session of that person in the app, with no
-grace period, so two instances renewing at once with the same cookie sign the person out everywhere. **Run more than one
-instance only with sticky sessions** (each person's requests to one instance), or call `getAccessToken()` where that
-race can't happen.
+Qeet ID treats a spent refresh token presented again as theft and ends every session of that person in the app.
+
+- **Several instances are safe where Qeet ID has its refresh grace window.** It has one while post-quantum tokens are
+  on (its discovery document then names `pq_jwks_uri`): a refresh token presented again within 30 seconds of its
+  rotation gets the same new tokens, so two instances renewing at once with the same cookie both carry on.
+- **Otherwise, run more than one instance only with sticky sessions** (each person's requests to one instance): without
+  the grace window, two instances renewing at once with the same cookie sign the person out everywhere.
 
 ## 🧬 Post-quantum ID tokens
 

@@ -5,7 +5,9 @@
 ## Context
 
 Qeet ID rotates refresh tokens. When a refresh token that was already used comes back, it assumes theft and
-revokes every token of the grant (`handleRefreshReuse` in `internal/federation/oidc/token.go`). A browser
+revokes every token of the grant (`handleRefreshReuse` in `internal/federation/oidc/refresh.go`). While its
+post-quantum tokens are on (`PQ_TOKENS_ENABLED`), it first allows a 30-second grace window: a just-rotated
+refresh token presented again gets the same new tokens instead. A browser
 sends requests in parallel (a page and its server functions, several tabs), all with the same cookie; and a
 request that left before the renewed cookie arrived still carries the old refresh token. Renewing for each
 of them would end the session.
@@ -31,6 +33,7 @@ ordinary load. The reuse window answers a request with tokens it would have had 
 
 **Limit:** the sharing is per process. Across instances, a burst of parallel requests at the moment of
 renewal can still race, and since the access token lives in one process's memory, so can two instances that
-each hold none. Qeet ID then revokes every token of that person in the app (no grace period); the README says to
-run several instances only with sticky sessions.
+each hold none. Where Qeet ID has its grace window, the second renewal within 30 seconds gets the same tokens
+and nothing ends. Without it, Qeet ID revokes every token of that person in the app; the README says to run
+several instances only with sticky sessions then.
 A shared store (Redis, say) would close it, at the cost of a stateful dependency every app would need.
