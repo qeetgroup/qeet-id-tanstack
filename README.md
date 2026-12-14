@@ -341,7 +341,8 @@ Qeet ID treats a spent refresh token presented again as theft and ends every ses
 
 - **Several instances are safe where Qeet ID has its refresh grace window.** It has one while post-quantum tokens are
   on (its discovery document then names `pq_jwks_uri`): a refresh token presented again within 30 seconds of its
-  rotation gets the same new tokens, so two instances renewing at once with the same cookie both carry on.
+  rotation, while its replacement is unused, gets the same new tokens, so two instances renewing at once with the same
+  cookie both carry on. Later, or once the replacement was used, it is still theft.
 - **Otherwise, run more than one instance only with sticky sessions** (each person's requests to one instance): without
   the grace window, two instances renewing at once with the same cookie sign the person out everywhere.
 

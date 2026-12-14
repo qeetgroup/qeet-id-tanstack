@@ -7,7 +7,7 @@
 Qeet ID rotates refresh tokens. When a refresh token that was already used comes back, it assumes theft and
 revokes every token of the grant (`handleRefreshReuse` in `internal/federation/oidc/refresh.go`). While its
 post-quantum tokens are on (`PQ_TOKENS_ENABLED`), it first allows a 30-second grace window: a just-rotated
-refresh token presented again gets the same new tokens instead. A browser
+refresh token presented again by the same client, while its replacement is unused, gets the same new tokens instead. A browser
 sends requests in parallel (a page and its server functions, several tabs), all with the same cookie; and a
 request that left before the renewed cookie arrived still carries the old refresh token. Renewing for each
 of them would end the session.

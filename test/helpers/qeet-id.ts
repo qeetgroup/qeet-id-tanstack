@@ -90,7 +90,7 @@ export interface MockQeetIdState {
   postQuantum: boolean;
   /** Kids left out of both key sets: a key not yet published, or retired. */
   unpublished: Set<string>;
-  /** The key sets' Cache-Control; undefined sends none. Default `max-age=3600`, as Qeet ID sends. */
+  /** The key sets' Cache-Control; undefined sends none. Default `public, max-age=3600`, as Qeet ID sends. */
   keySetCacheControl: string | undefined;
   /** Rewrites the next ID tokens after signing, to forge or tamper with them. */
   tamper: ((idToken: string) => string | Promise<string>) | undefined;
@@ -147,7 +147,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     signingAlg: "ES256",
     postQuantum: false,
     unpublished: new Set(),
-    keySetCacheControl: "max-age=3600",
+    keySetCacheControl: "public, max-age=3600",
     tamper: undefined,
     discovery: {},
     organizationName: "Brightleaf Foods",

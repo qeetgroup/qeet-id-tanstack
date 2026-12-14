@@ -58,7 +58,8 @@ minute, and `getAccessToken` renews where an instance holds none.
 | An application's code is always for its own organisation | `internal/federation/oidc/authorize.go` (`AuthorizeInLoginSession`) |
 | Application tokens are refused everywhere but userinfo | `internal/bootstrap/router.go` (`RefuseApplicationTokens`), `permissions.go` (`ApplicationTokenRoutes`) |
 | Logout takes `client_id`, `post_logout_redirect_uri`, `state`, `id_token_hint`; no `logout_hint`. Without `id_token_hint` the person confirms on `{login}/sign-out` (this package's case); an unregistered `post_logout_redirect_uri` lands on the hosted signed-out page | `internal/federation/oidc/logout.go` (`endSession`) |
-| A spent refresh token presented again revokes every token of the (client, user). Approved, while `PQ_TOKENS_ENABLED` is on: a 30 s grace window in which a just-rotated one gets the same new tokens instead | `internal/federation/oidc/refresh.go` (`renewableToken`, `handleRefreshReuse`) |
+| A spent refresh token presented again revokes every token of the (client, user). While `PQ_TOKENS_ENABLED` is on, a just-rotated one from the same client within 30 s, its replacement unused, gets the same new tokens instead (`oidc.refresh_token_retried`) | `internal/federation/oidc/refresh.go` (`renewableToken`, `handleRefreshReuse`) |
+| Both key sets send `Cache-Control: public, max-age=3600` | `internal/federation/oidc/discovery.go` |
 | Access tokens 10 minutes, refresh tokens 168 hours (7 days) unused by default, restarted at each renewal | `internal/platform/config/config.go` |
 
 ## Testing

@@ -16,8 +16,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`getAccessToken()` returns the access token from the server's memory**, cached per session until its last minute.
   Where the instance holds none (another instance, a restart), it renews with the refresh token and sets the rotated one
   in the cookie; concurrent renewals in one process share one call. Several instances are safe where Qeet ID has its
-  30-second refresh grace window (on while post-quantum tokens are on), which answers a just-rotated refresh token with
-  the same new tokens; otherwise run them only with sticky sessions, as two instances renewing at once with the same
+  30-second refresh grace window (on while post-quantum tokens are on), which answers a just-rotated refresh token
+  whose replacement is unused with the same new tokens; otherwise run them only with sticky sessions, as two instances renewing at once with the same
   cookie make Qeet ID end every session of that person in the app. Without a refresh token, the access token stays in
   the cookie.
 - **Signing out uses RP-initiated logout with `client_id`**, without `id_token_hint`: Qeet ID asks the person to confirm
