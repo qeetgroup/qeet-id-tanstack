@@ -30,7 +30,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before. Post-quantum turned on or off is followed at the next discovery, within the hour. A `pq_jwks_uri` that isn't
   https on `jwks_uri`'s origin is refused: no ID token verifies (`jwks_unavailable`) until it is fixed. Needs `@qeet-id/node` with `postQuantum` and `pqJwksUrl`, and
   Web Crypto with ML-DSA (Node.js 24.7 or later, or Bun); elsewhere an ML-DSA ID token is refused and the log says
-  why. ML-DSA sessions take 14–19 KB of cookies: see the README.
+  why. The session cookie stays about 0.9 KB with ML-DSA, as with ES256: ML-DSA tokens live only in server memory.
 
 ### Changed
 
