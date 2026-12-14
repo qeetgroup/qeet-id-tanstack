@@ -523,16 +523,23 @@ describe("post-quantum ID tokens", () => {
   it.each([
     ["on another origin than jwks_uri", "https://keys.evil.example/.well-known/jwks-pq.json"],
     ["over plain http", `${BASE_URL.replace("https:", "http:")}/.well-known/jwks-pq.json`],
-  ])("refuse a pq_jwks_uri %s: ES256 alone, and a warning", async (_, pqJwksUri) => {
-    const { mock, signIn, warnings } = await setup();
+  ])("refuse to verify with a pq_jwks_uri %s", async (_, pqJwksUri) => {
+    const { mock, signIn, jar, warnings } = await setup();
     mock.state.postQuantum = true;
     mock.state.discovery = { pq_jwks_uri: pqJwksUri };
-    expect((await signIn()).location).toBe("/invoices");
-    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
-    expect(mock.calls.some((call) => call.path === "/.well-known/jwks-pq.json")).toBe(false);
-    expect(warnings).toEqual([[expect.stringMatching(/pq_jwks_uri isn't https on jwks_uri's origin/), undefined]]);
-    mock.state.signingAlg = "ML-DSA-65";
     expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(jar.cookies.has("__Host-qeet-id-session")).toBe(false);
+    expect(mock.calls.some((call) => call.path.startsWith("/.well-known/jwks"))).toBe(false);
+    expect(warnings).toEqual([
+      [
+        "The sign-in couldn't be completed.",
+        {
+          error: "TokenVerificationError",
+          code: "jwks_unavailable",
+          reason: "Qeet ID's pq_jwks_uri isn't an https URL on jwks_uri's origin.",
+        },
+      ],
+    ]);
   });
 
   it("follow post-quantum being turned on, then off, at the next discovery", async () => {

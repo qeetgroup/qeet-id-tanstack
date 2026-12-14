@@ -11,7 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Post-quantum ID tokens.** Where Qeet ID's discovery document names `pq_jwks_uri` (post-quantum tokens on), ID
   tokens signed with ML-DSA-65 or ML-DSA-87 verify, against those keys and `jwks_uri`'s; without it, ES256 alone, as
   before. Post-quantum turned on or off is followed at the next discovery, within the hour. A `pq_jwks_uri` that isn't
-  https on `jwks_uri`'s origin is refused, with a warning. Needs `@qeet-id/node` with `postQuantum` and `pqJwksUrl`, and
+  https on `jwks_uri`'s origin is refused: no ID token verifies (`jwks_unavailable`) until it is fixed. Needs `@qeet-id/node` with `postQuantum` and `pqJwksUrl`, and
   Web Crypto with ML-DSA (Node.js 24.7 or later, or Bun); elsewhere an ML-DSA ID token is refused and the log says
   why. ML-DSA sessions take 14–19 KB of cookies: see the README.
 

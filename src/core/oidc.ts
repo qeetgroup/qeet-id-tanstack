@@ -4,7 +4,16 @@
  * against Qeet ID through `@qeet-id/node`.
  */
 
-import { type DiscoveryDocument, type Logger, OAuthError, QeetID, type TokenResponse, TokenVerifier, discover } from "@qeet-id/node";
+import {
+  type DiscoveryDocument,
+  type Logger,
+  OAuthError,
+  QeetID,
+  type TokenResponse,
+  TokenVerificationError,
+  TokenVerifier,
+  discover,
+} from "@qeet-id/node";
 import type { QeetIDConfig } from "./config.js";
 import { VERSION } from "./version.js";
 
@@ -61,7 +70,6 @@ export class OidcClient {
   readonly api: QeetID;
   readonly #config: QeetIDConfig;
   readonly #fetch: typeof fetch | undefined;
-  readonly #logger: Logger | undefined;
   readonly #now: () => number;
   #metadata: { document: DiscoveryDocument; fetchedAt: number } | undefined;
   #loading: Promise<DiscoveryDocument> | undefined;
@@ -71,7 +79,6 @@ export class OidcClient {
   constructor(config: QeetIDConfig, options: OidcClientOptions = {}) {
     this.#config = config;
     this.#fetch = options.fetch;
-    this.#logger = options.logger;
     this.#now = options.now ?? Date.now;
     this.api = new QeetID({
       baseUrl: config.baseUrl,
@@ -95,16 +102,13 @@ export class OidcClient {
         if (typeof document.authorization_endpoint !== "string" || typeof document.jwks_uri !== "string") {
           throw new TypeError("Qeet ID's discovery document has no authorization endpoint or JWKS.");
         }
-        if (document.pq_jwks_uri !== undefined && pqKeySetUrl(document) === undefined) {
-          this.#logger?.warn?.("Qeet ID's pq_jwks_uri isn't https on jwks_uri's origin, so ML-DSA ID tokens are refused.");
-        }
         // A new issuer or key set needs a new verifier.
         const previous = this.#metadata?.document;
         if (
           !previous ||
           previous.issuer !== document.issuer ||
           previous.jwks_uri !== document.jwks_uri ||
-          pqKeySetUrl(previous) !== pqKeySetUrl(document)
+          previous.pq_jwks_uri !== document.pq_jwks_uri
         ) {
           this.#verifier = undefined;
         }
@@ -160,6 +164,9 @@ export class OidcClient {
   async verifyIdToken(idToken: string): Promise<IdTokenClaims> {
     const metadata = await this.metadata();
     const pqJwksUrl = pqKeySetUrl(metadata);
+    if (pqJwksUrl === null) {
+      throw new TokenVerificationError("jwks_unavailable", "Qeet ID's pq_jwks_uri isn't an https URL on jwks_uri's origin.");
+    }
     this.#verifier ??= new TokenVerifier({
       issuer: metadata.issuer,
       audience: this.#config.clientId,
@@ -230,12 +237,13 @@ export class OidcClient {
   }
 }
 
-/** Discovery's `pq_jwks_uri`, the ML-DSA key set, when it is https on `jwks_uri`'s origin. */
-function pqKeySetUrl(document: DiscoveryDocument): string | undefined {
+/** Discovery's `pq_jwks_uri`, the ML-DSA key set: undefined without one, null unless https on `jwks_uri`'s origin. */
+function pqKeySetUrl(document: DiscoveryDocument): string | undefined | null {
   const pq = document.pq_jwks_uri;
-  if (typeof pq !== "string" || !URL.canParse(pq) || !URL.canParse(document.jwks_uri)) return undefined;
+  if (pq === undefined) return undefined;
+  if (typeof pq !== "string" || !URL.canParse(pq) || !URL.canParse(document.jwks_uri)) return null;
   const url = new URL(pq);
-  return url.protocol === "https:" && url.origin === new URL(document.jwks_uri).origin ? pq : undefined;
+  return url.protocol === "https:" && url.origin === new URL(document.jwks_uri).origin ? pq : null;
 }
 
 /**
