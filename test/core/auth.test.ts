@@ -452,6 +452,26 @@ describe("the session", () => {
     expect(mock.callsTo("/oauth/revoke")).toHaveLength(1);
   });
 
+  it("doesn't spend the refresh token when discovery can't be read at renewal", async () => {
+    const { auth, jar, signIn, mock } = await setup();
+    await signIn();
+    const realFetch = mock.fetch;
+    const noDiscovery: typeof fetch = async (input, init) => {
+      if (new Request(input, init).url.endsWith("/openid-configuration")) throw new TypeError("fetch failed");
+      return realFetch(input, init);
+    };
+    const warnings: unknown[] = [];
+    const cold = new QeetIDAuth(auth.config, {
+      fetch: noDiscovery,
+      now: () => Date.now() + 9.5 * MINUTE,
+      logger: { warn: (m) => warnings.push(m) },
+    });
+    expect((await cold.loadSession(jar.request("/"))).session?.user.id).toBe(PERSON.sub);
+    expect(mock.callsTo("/v1/oauth/token")).toHaveLength(1);
+    expect([...mock.grants.values()].every((grant) => !grant.used && !grant.revoked)).toBe(true);
+    expect(warnings).toEqual([expect.stringMatching(/couldn't be renewed yet/)]);
+  });
+
   it("updates the person's claims from the renewed ID token", async () => {
     const { auth, jar, signIn, advance, mock } = await setup();
     await signIn();

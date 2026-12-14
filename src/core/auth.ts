@@ -348,6 +348,8 @@ export class QeetIDAuth {
   /** Renews with the session's refresh token, caching the new access token. */
   async #renew(current: StoredSession): Promise<StoredSession> {
     if (current.refreshToken === null) throw new RenewalRejected("The session has no refresh token.");
+    // Discovery first: once the refresh token is spent, the new ID token must be checkable.
+    await this.oidc.metadata();
     const tokens = await this.oidc.renew(current.refreshToken);
     const renewed = await this.#renewed(current, tokens);
     this.#cacheAccessToken(renewed.id, tokens.access_token, renewed.accessTokenExpiresAt);
