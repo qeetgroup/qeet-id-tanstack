@@ -786,6 +786,82 @@ describe("post-quantum ID tokens", () => {
   });
 });
 
+describe("a rotated ES256 key", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("verifies with a key published days before it signs, from the key set already fetched", async () => {
+    const { mock, signIn, warnings } = await setup();
+    const next = await mock.publishEcKey();
+    await signIn();
+    mock.signWithEcKey(next);
+    expect((await signIn()).location).toBe("/invoices");
+    expect(headerOf(mock.issued[1]?.id)).toMatchObject({ alg: "ES256", kid: next.kid });
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it("keeps a session whose renewal is signed by a key it hasn't fetched yet", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { auth, jar, mock, signIn, warnings } = await setup();
+    await signIn();
+    mock.signWithEcKey(await mock.publishEcKey());
+    vi.setSystemTime(Date.now() + 9.5 * MINUTE);
+    const request = jar.request("/");
+    const loaded = await auth.loadSession(request);
+    expect(loaded.session?.user.id).toBe(PERSON.sub);
+    expect(loaded.cookies).toHaveLength(1);
+    expect((await auth.getAccessToken(request)).accessToken).toBe(mock.issued[1]?.access);
+    // One fetch for the unknown kid.
+    expect(mock.callsTo("/.well-known/jwks.json")).toHaveLength(2);
+    expect(warnings).toEqual([]);
+  });
+
+  it("carries a session through an emergency withdrawal, and refuses the withdrawn key once refetched", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { auth, jar, mock, signIn, warnings } = await setup();
+    const withdrawn = await mock.signingKey("ES256");
+    await signIn();
+    // Withdrawn at once; the replacement signs from then on.
+    mock.state.unpublished.add(withdrawn.kid);
+    mock.signWithEcKey(await mock.publishEcKey());
+    vi.setSystemTime(Date.now() + 9.5 * MINUTE);
+    const loaded = await auth.loadSession(jar.request("/"));
+    expect(loaded.session?.user.id).toBe(PERSON.sub);
+    jar.apply(loaded.cookies);
+    expect(warnings).toEqual([]);
+    mock.signWithEcKey(withdrawn);
+    expect((await signIn()).location).toBe("/invoices?authError=session_unavailable");
+    expect(warnings.at(-1)?.[1]).toMatchObject({ code: "unknown_key" });
+  });
+
+  it("ends the session cleanly when a renewal after a withdrawal can't be verified, and signing in again works", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { auth, jar, mock, signIn, warnings } = await setup();
+    const withdrawn = await mock.signingKey("ES256");
+    await signIn();
+    // The replacement signs before its key is visible in jwks.json.
+    const replacement = await mock.publishEcKey();
+    mock.state.unpublished.add(replacement.kid);
+    mock.state.unpublished.add(withdrawn.kid);
+    mock.signWithEcKey(replacement);
+    vi.setSystemTime(Date.now() + 9.5 * MINUTE);
+    const loaded = await auth.loadSession(jar.request("/"));
+    expect(loaded).toEqual({ session: null, cookies: ["__Host-qeet-id-session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"] });
+    expect(mock.callsTo("/oauth/revoke")).toHaveLength(1);
+    expect(warnings.at(-1)).toEqual([
+      "The renewed ID token failed verification, so the session ended.",
+      expect.objectContaining({ code: "unknown_key" }),
+    ]);
+    jar.apply(loaded.cookies);
+    mock.state.unpublished.delete(replacement.kid);
+    vi.setSystemTime(Date.now() + MINUTE);
+    expect((await signIn()).location).toBe("/invoices");
+    expect((await auth.loadSession(jar.request("/"))).session?.user.id).toBe(PERSON.sub);
+  });
+});
+
 describe("the access token", () => {
   /** Another instance of the app, or this one after a restart: same configuration, nothing in memory. */
   function coldInstance(auth: QeetIDAuth, mock: Awaited<ReturnType<typeof createMockQeetId>>, offset = 0) {

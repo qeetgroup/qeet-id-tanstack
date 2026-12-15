@@ -110,6 +110,10 @@ export interface MockQeetId {
   signJwt(claims: Record<string, unknown>, signingKeys?: CryptoKeyPair): Promise<string>;
   /** The key Qeet ID signs with for `alg`. */
   signingKey(alg: SigningAlg): Promise<SigningKey>;
+  /** Publishes a new ES256 key in jwks.json without signing with it, as Qeet ID does days before a rotation. */
+  publishEcKey(): Promise<SigningKey>;
+  /** Signs ES256 tokens with `key` from now on. */
+  signWithEcKey(key: SigningKey): void;
   idToken(nonce?: string): Promise<string>;
   /** Changes who signs in from now on. */
   setPerson(next: Record<string, unknown>): void;
@@ -124,6 +128,8 @@ export interface MockQeetId {
 export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise<MockQeetId> {
   const keys = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const ecKey: SigningKey = { kid: "test-signing-key", alg: "ES256", keys };
+  const ecKeys: SigningKey[] = [ecKey];
+  let ecSigner = ecKey;
   // Made on first use, so the ES256 tests run where Web Crypto has no ML-DSA.
   const mlDsaKeys = new Map<SigningAlg, Promise<SigningKey>>();
   const authorizations = new Map<string, Authorization>();
@@ -161,7 +167,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
   };
 
   function signingKey(alg: SigningAlg): Promise<SigningKey> {
-    if (alg === "ES256") return Promise.resolve(ecKey);
+    if (alg === "ES256") return Promise.resolve(ecSigner);
     let key = mlDsaKeys.get(alg);
     if (!key) {
       key = (crypto.subtle.generateKey({ name: alg }, true, ["sign", "verify"]) as Promise<CryptoKeyPair>).then((pair) => ({
@@ -186,7 +192,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
 
   /** A key set as Qeet ID publishes it: `kty`, the key's members, `use`, `alg` and `kid`. */
   async function keySet(postQuantum: boolean): Promise<Response> {
-    const published = postQuantum ? [ecKey, await signingKey("ML-DSA-65"), await signingKey("ML-DSA-87")] : [ecKey];
+    const published = postQuantum ? [...ecKeys, await signingKey("ML-DSA-65"), await signingKey("ML-DSA-87")] : [...ecKeys];
     const jwks = [];
     for (const key of published.filter(({ kid }) => !state.unpublished.has(kid))) {
       // An ML-DSA key exports as AKP, its public key in pub (RFC 9964).
@@ -346,6 +352,15 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     grants,
     signJwt,
     signingKey,
+    async publishEcKey() {
+      const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+      const key: SigningKey = { kid: `test-signing-key-${ecKeys.length + 1}`, alg: "ES256", keys: pair };
+      ecKeys.push(key);
+      return key;
+    },
+    signWithEcKey(key) {
+      ecSigner = key;
+    },
     idToken,
     setPerson(next) {
       person = { ...next };
