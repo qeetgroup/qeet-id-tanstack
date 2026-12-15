@@ -4,7 +4,16 @@
  * against Qeet ID through `@qeet-id/node`.
  */
 
-import { type DiscoveryDocument, type Logger, OAuthError, QeetID, type TokenResponse, TokenVerifier, discover } from "@qeet-id/node";
+import {
+  type DiscoveryDocument,
+  type Logger,
+  OAuthError,
+  QeetID,
+  type TokenResponse,
+  TokenVerificationError,
+  TokenVerifier,
+  discover,
+} from "@qeet-id/node";
 import type { QeetIDConfig } from "./config.js";
 import { VERSION } from "./version.js";
 
@@ -93,7 +102,14 @@ export class OidcClient {
         if (typeof document.authorization_endpoint !== "string" || typeof document.jwks_uri !== "string") {
           throw new TypeError("Qeet ID's discovery document has no authorization endpoint or JWKS.");
         }
-        if (this.#metadata?.document.issuer !== document.issuer || this.#metadata?.document.jwks_uri !== document.jwks_uri) {
+        // A new issuer or key set needs a new verifier.
+        const previous = this.#metadata?.document;
+        if (
+          !previous ||
+          previous.issuer !== document.issuer ||
+          previous.jwks_uri !== document.jwks_uri ||
+          previous.pq_jwks_uri !== document.pq_jwks_uri
+        ) {
           this.#verifier = undefined;
         }
         this.#metadata = { document, fetchedAt: this.#now() };
@@ -141,16 +157,22 @@ export class OidcClient {
   }
 
   /**
-   * Verifies an ID token: its ES256 signature against Qeet ID's keys, `iss`,
-   * `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
+   * Verifies an ID token: its ES256 or ML-DSA signature against Qeet ID's keys,
+   * `iss`, `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
    * §3.1.3.7). The caller checks `nonce` at sign-in and `sub` at renewal.
    */
   async verifyIdToken(idToken: string): Promise<IdTokenClaims> {
     const metadata = await this.metadata();
+    const pqJwksUrl = pqKeySetUrl(metadata);
+    if (pqJwksUrl === null) {
+      throw new TokenVerificationError("jwks_unavailable", "Qeet ID's pq_jwks_uri isn't an https URL on jwks_uri's origin.");
+    }
     this.#verifier ??= new TokenVerifier({
       issuer: metadata.issuer,
       audience: this.#config.clientId,
       jwksUrl: metadata.jwks_uri,
+      // ML-DSA only where Qeet ID has post-quantum tokens on.
+      ...(pqJwksUrl === undefined ? {} : { postQuantum: true, pqJwksUrl }),
       ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
     });
     const claims = (await this.#verifier.verify(idToken)) as unknown as IdTokenClaims;
@@ -197,22 +219,32 @@ export class OidcClient {
   }
 
   /**
-   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2),
-   * which ends the person's hosted-login session at Qeet ID and comes back to
-   * `postLogoutRedirectUri` when Qeet ID has it registered. `undefined` when
+   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2)
+   * with `client_id`, which ends the person's hosted-login session at Qeet ID
+   * and comes back to `postLogoutRedirectUri` when Qeet ID has it registered.
+   * The session keeps no ID token for `id_token_hint`, and Qeet ID has no
+   * `logout_hint`, so Qeet ID asks the person to confirm. `undefined` when
    * Qeet ID advertises no `end_session_endpoint`.
    */
-  async endSessionUrl(idToken: string, postLogoutRedirectUri: string): Promise<string | undefined> {
+  async endSessionUrl(postLogoutRedirectUri: string): Promise<string | undefined> {
     const endpoint = (await this.metadata()).end_session_endpoint;
     if (typeof endpoint !== "string") return undefined;
     const url = new URL(endpoint);
     url.search = new URLSearchParams({
-      id_token_hint: idToken,
       client_id: this.#config.clientId,
       post_logout_redirect_uri: postLogoutRedirectUri,
     }).toString();
     return url.toString();
   }
+}
+
+/** Discovery's `pq_jwks_uri`, the ML-DSA key set: undefined without one, null unless https on `jwks_uri`'s origin. */
+function pqKeySetUrl(document: DiscoveryDocument): string | undefined | null {
+  const pq = document.pq_jwks_uri;
+  if (pq === undefined) return undefined;
+  if (typeof pq !== "string" || !URL.canParse(pq) || !URL.canParse(document.jwks_uri)) return null;
+  const url = new URL(pq);
+  return url.protocol === "https:" && url.origin === new URL(document.jwks_uri).origin ? pq : null;
 }
 
 /**

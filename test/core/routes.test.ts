@@ -126,7 +126,7 @@ describe("POST {base}/sign-out", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     const { redirectTo } = (await response.json()) as { redirectTo: string };
-    expect(redirectTo).toMatch(new RegExp(`^${BASE_URL}/v1/oauth/logout\\?id_token_hint=`));
+    expect(redirectTo).toMatch(new RegExp(`^${BASE_URL}/v1/oauth/logout\\?client_id=`));
     expect(new URL(redirectTo).searchParams.get("post_logout_redirect_uri")).toBe(`${ORIGIN}/goodbye`);
     expect(jar.cookies.size).toBe(0);
   });
