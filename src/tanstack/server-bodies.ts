@@ -13,10 +13,12 @@ import { handleAuthRequest } from "../core/routes.js";
 import { getQeetIDAuth } from "./runtime.js";
 
 /** What middleware sees on a session route. */
-const NOT_READ: LoadedSession = Object.freeze({ session: null, tokens: null, cookies: Object.freeze([]) });
+const NOT_READ: LoadedSession = Object.freeze({ session: null, cookies: Object.freeze([]) });
 
 /** Requests whose response already carries the session's cookies. */
 const applied = new WeakSet<Request>();
+/** Requests whose response already carries an access-token renewal's cookies. */
+const appliedTokens = new WeakSet<Request>();
 
 /**
  * The current request's session. The first read in a request marks the
@@ -42,11 +44,18 @@ export async function readSession(): Promise<Session | null> {
   return (await loadCurrentSession()).session;
 }
 
-/** The current session's access token. */
+/** The current session's access token, from this process's cache or a renewal that sets the cookie. */
 export async function readAccessToken(): Promise<string> {
-  const { tokens } = await loadCurrentSession();
-  if (!tokens) throw new NotSignedInError();
-  return tokens.accessToken;
+  const { session } = await loadCurrentSession();
+  if (!session) throw new NotSignedInError();
+  const request = getRequest();
+  const { accessToken, cookies } = await getQeetIDAuth().getAccessToken(request);
+  if (!appliedTokens.has(request)) {
+    appliedTokens.add(request);
+    if (cookies.length > 0) appendResponseHeader("Set-Cookie", [...cookies]);
+  }
+  if (accessToken === null) throw new NotSignedInError();
+  return accessToken;
 }
 
 /** Whether the signed-in person holds `permission`, asked of Qeet ID now. */

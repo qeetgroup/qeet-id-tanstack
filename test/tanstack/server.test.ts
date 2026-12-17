@@ -74,7 +74,7 @@ describe("reading the session in a request", () => {
       expect(await bodies.readSession()).toBeNull();
     }
     expect(start.headers).toEqual([]);
-    expect(mock.callsTo("/v1/oauth/token-code")).toHaveLength(1);
+    expect(mock.callsTo("/v1/oauth/token")).toHaveLength(1);
     start.request = jar.request("/authors");
     expect((await bodies.readSession())?.user.id).toBe(PERSON.sub);
   });
@@ -102,6 +102,20 @@ describe("server helpers", () => {
     await signIn();
     start.request = jar.request("/");
     expect(await helpers.getAccessToken()).toMatch(/^eyJ/);
+  });
+
+  it("getAccessToken sets the rotated refresh token's cookie when this process had to renew", async () => {
+    const { jar, signIn, auth, mock } = await setup();
+    await signIn();
+    setQeetIDAuth(new QeetIDAuth(auth.config, { fetch: mock.fetch, logger: {} }));
+    start.request = jar.request("/");
+    expect(await helpers.getAccessToken()).toBe(mock.issued[1]?.access);
+    expect(await helpers.getAccessToken()).toBe(mock.issued[1]?.access);
+    expect(start.headers).toEqual([
+      ["set:Cache-Control", "no-store"],
+      ["append:Set-Cookie", [expect.stringMatching(/^__Host-qeet-id-session=/)]],
+    ]);
+    expect(mock.callsTo("/v1/oauth/token")).toHaveLength(2);
   });
 
   it("checkPermission asks Qeet ID with the API key", async () => {
@@ -156,6 +170,6 @@ describe("the middleware", () => {
     await signIn();
     start.request = jar.request("/api/invoices");
     const signedIn = await run(requireSessionMiddleware, "serverFn");
-    expect(signedIn.next.mock.calls[0]?.[0]?.context).toMatchObject({ session: { organization: { id: PERSON.tenant_id } } });
+    expect(signedIn.next.mock.calls[0]?.[0]?.context).toMatchObject({ session: { organization: { id: PERSON.organization_id } } });
   });
 });

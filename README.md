@@ -19,8 +19,8 @@
 
 `@qeet-id/tanstack` adds **Sign in with Qeet ID** to a TanStack Start app. Visitors sign in on Qeet ID's hosted pages
 with a passkey, a password or a magic link, and come back signed in. Your loaders, server functions, server routes and
-components know who they are. The access, ID and refresh tokens live in an encrypted, HttpOnly cookie on your server's
-side of the wire: the browser never holds a token and never calls Qeet ID.
+components know who they are. The person's verified claims and the refresh token live in an encrypted, HttpOnly cookie,
+the access token in your server's memory: the browser never holds a token and never calls Qeet ID.
 
 ## 📦 What's inside
 
@@ -28,7 +28,7 @@ side of the wire: the browser never holds a token and never calls Qeet ID.
 |:--|:--|
 | 🚪 **Session routes** | Sign-in, sign-up, callback, session, sign-out and organisation switching, from one catch-all server route |
 | 🍪 **Encrypted sessions** | An AES-256-GCM sealed, `HttpOnly`, `SameSite=Lax`, `__Host-` cookie; secrets rotate without signing anyone out |
-| 🔄 **Renewal** | The access token is renewed in its last minute, once per refresh token even under parallel requests |
+| 🔄 **Renewal** | The access token is renewed in its last minute, once per refresh token even under parallel requests, and kept in server memory |
 | 🛡️ **Protection** | A `beforeLoad` guard for pages, and request middleware for server functions and server routes |
 | 👤 **The session anywhere** | `getSession()` in loaders and `beforeLoad`, on the server while rendering and over RPC on navigation |
 | ⚛️ **Components** | Everything from `@qeet-id/react`, with its provider wired to the session the server rendered: no flash |
@@ -51,7 +51,7 @@ flowchart LR
     subgraph server["🖥️ Your TanStack Start server"]
         R["/auth/* routes"]
         G["requireSession · getSession<br/>middleware · server helpers"]
-        C[("🍪 encrypted cookie<br/>tokens")]
+        C[("🍪 encrypted cookie<br/>claims, refresh token")]
     end
     UI -->|"same-origin fetch,<br/>X-Qeet-ID-Request: 1"| R
     UI -->|"navigations, server functions"| G
@@ -79,11 +79,14 @@ sequenceDiagram
 ```
 
 At the callback the app checks the `state` against the sign-in cookie, the `iss` against the issuer (RFC 9207) and the ID
-token's ES256 signature, issuer, audience, expiry and `nonce`, then seals the tokens into the session cookie.
+token's signature (ES256, or ML-DSA: see [Post-quantum ID tokens](#-post-quantum-id-tokens)), issuer, audience, expiry and
+`nonce`. It seals the person's claims and the refresh token into the session cookie, keeps the access token in memory
+and drops the ID token.
 
 ## 📥 Install
 
-Node.js 22.12 or later, TanStack Start 1.169 or later, React 19.
+Node.js 22.12 or later (24.7 or later, or Bun, for [ML-DSA ID tokens](#-post-quantum-id-tokens)), TanStack Start 1.169 or
+later, React 19.
 
 ```sh
 bun add @qeet-id/tanstack @qeet-id/react @qeet-id/node
@@ -110,7 +113,7 @@ In Qeet ID, create a **confidential web application** in your organisation, and 
 | `QEET_ID_BASE_PATH` | | Where the session routes live. Default `/auth` |
 | `QEET_ID_SCOPES` | | Default `openid email profile`. Add `offline_access` if the application lists it among its scopes |
 | `QEET_ID_POST_SIGN_OUT_REDIRECT_URI` | | Where Qeet ID sends people after signing out. Default `{your origin}/` |
-| `QEET_ID_SESSION_MAX_AGE` | | Seconds a session lasts without renewal. Default `2592000` (30 days, Qeet ID's refresh token lifetime) |
+| `QEET_ID_SESSION_MAX_AGE` | | Seconds a session lasts without renewal. Default `604800` (7 days, Qeet ID's refresh token lifetime) |
 | `QEET_ID_API_KEY` | | A server-side API key: fills the session's organisation name, roles and permissions, and enables `checkPermission` |
 
 Plain `http` is accepted for `localhost` only; there the cookies drop `Secure` and the `__Host-` prefix. A missing or
@@ -279,7 +282,7 @@ Server-only helpers, from `@qeet-id/tanstack/server`:
 
 | Helper | |
 |:--|:--|
-| `getAccessToken()` | The session's access token, renewed when close to expiry, to call an API that accepts Qeet ID tokens. Keep it on the server |
+| `getAccessToken()` | The session's access token, to call an API that accepts Qeet ID tokens. Held in the server's memory until its last minute; where this instance holds none (another instance signed the person in, or a restart), renewed with the refresh token, whose successor goes into the cookie. Keep it on the server |
 | `checkPermission(permission)` | Asks Qeet ID now whether the signed-in person holds a permission (roles and attribute policies together). Needs `QEET_ID_API_KEY` |
 | `getQeetIDClient()` | The configured `@qeet-id/node` client, for the management API |
 | `authRouteHandlers` | The session routes' handlers |
@@ -289,8 +292,8 @@ Called in the browser, the server-only helpers throw instead of running.
 
 ## 🏢 Organisations
 
-A Qeet ID application belongs to one organisation, and its sign-in is always for that organisation: the session's
-`organization.id` is the ID token's `tenant_id`. With `QEET_ID_API_KEY`, the session also carries the organisation's name
+A Qeet ID application belongs to one organization, and its sign-in is always for that organization: the session's
+`organization.id` is the ID token's `organization_id`. With `QEET_ID_API_KEY`, the session also carries the organization's name
 and the person's role names and permission keys, looked up at sign-in and every five minutes after.
 
 **`roles` and `permissions` are hints for the UI.** Decide what someone may do on the server, with `checkPermission`:
@@ -313,9 +316,10 @@ Qeet ID doesn't let an application move a person's sign-in to another organisati
 ## 👋 Signing out
 
 `<SignOutButton>` and `useQeetID().signOut()` from `@qeet-id/react` call `POST /auth/sign-out`. The server revokes the
-refresh token at Qeet ID, clears the session cookie and answers Qeet ID's sign-out URL, with the ID token as the hint, so
-the hosted-login session ends too. Qeet ID then sends the browser to `returnTo` on your site when one was given and is
-registered as a post-logout redirect URI, otherwise to `QEET_ID_POST_SIGN_OUT_REDIRECT_URI`.
+refresh token at Qeet ID, clears the session cookie and answers Qeet ID's sign-out URL with `client_id`, so the
+hosted-login session ends too. The session keeps no ID token for `id_token_hint`, so Qeet ID asks the person to confirm,
+then sends the browser to `returnTo` on your site when one was given and is registered as a post-logout redirect URI,
+otherwise to `QEET_ID_POST_SIGN_OUT_REDIRECT_URI`.
 
 Signing out of Qeet ID ends the refresh grants every application received in that sign-in, so the other apps' sessions
 end at their next renewal, within ten minutes.
@@ -325,15 +329,37 @@ end at their next renewal, within ten minutes.
 | | |
 |:--|:--|
 | 🍪 **Cookies** | `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`, the `__Host-` prefix; sealed as a JWE (`dir`, `A256GCM`) with a key derived per secret and purpose by HKDF |
-| 🧾 **Tokens** | Never in the browser, never in the session JSON, never in a log. A typical session seals to about 2.4 KB, one cookie; a long permission list is split into chunks |
+| 🧾 **Tokens** | Never in the browser, never in the session JSON, never in a log. The cookie keeps the person's verified claims and the refresh token, about 0.9 KB sealed whatever the signing algorithm (a long permission list is split into chunks); the ID token is dropped once verified; the access token stays in server memory, at most 5,000 sessions per process. Without a refresh token, which couldn't fetch another, the access token stays in the cookie |
 | 🧱 **CSRF** | POSTs need `X-Qeet-ID-Request: 1`, and are refused with `Sec-Fetch-Site: cross-site` or another `Origin`. No state changes on GET |
 | ↩️ **Redirects** | Every `returnTo` must be a path on your site; `//host`, `/\host`, other origins and schemes become `/` |
-| 🔁 **Renewal** | Requests carrying the same refresh token share one renewal for a minute: Qeet ID ends the whole grant when a spent refresh token comes back |
+| 🔁 **Renewal** | Requests carrying the same refresh token share one renewal for a minute: Qeet ID ends the whole grant when a spent refresh token comes back (after its 30-second grace window, where it has one) |
 | 🗄️ **Caching** | Session routes, and pages rendered with the session, are `Cache-Control: no-store` |
 
-Sessions live in the cookie, so instances need only the same `QEET_ID_COOKIE_SECRET`. Renewals are shared within one
-process; across instances, a burst of parallel requests at the moment of renewal can still race, and Qeet ID then ends
-the session. Route a person's requests to one instance (sticky sessions) where that matters.
+Sessions live in the cookie, so instances need only the same `QEET_ID_COOKIE_SECRET`. Access tokens and renewals are
+per process: an instance that holds no access token for a session renews to get one, and that rotates the refresh token.
+Qeet ID treats a spent refresh token presented again as theft and ends every session of that person in the app.
+
+- **Several instances are safe where Qeet ID has its refresh grace window.** It has one while post-quantum tokens are
+  on (its discovery document then names `pq_jwks_uri`): a refresh token presented again within 30 seconds of its
+  rotation, while its replacement is unused, gets the same new tokens, so two instances renewing at once with the same
+  cookie both carry on. Later, or once the replacement was used, it is still theft.
+- **Otherwise, run more than one instance only with sticky sessions** (each person's requests to one instance): without
+  the grace window, two instances renewing at once with the same cookie sign the person out everywhere.
+
+## 🧬 Post-quantum ID tokens
+
+Qeet ID can sign an application's tokens with ML-DSA-65 or ML-DSA-87 (FIPS 204, RFC 9964) instead of ES256. Nothing
+to configure: where Qeet ID has post-quantum tokens on, its discovery document names `pq_jwks_uri`, and ID tokens are
+verified against those keys as well as `jwks_uri`'s. Without it, ES256 alone, as before.
+
+| | |
+|:--|:--|
+| 🔑 **Keys** | From the discovery document of `QEET_ID_BASE_URL`, never from the token. A `pq_jwks_uri` that isn't https on `jwks_uri`'s origin is refused: no ID token verifies until it is fixed (`jwks_unavailable`, the reason in the log). Each key verifies only its own algorithm, so `none`, HMAC and algorithm confusion are refused |
+| ⏱️ **Caching** | Keys for the key set's `max-age`, held between 30 seconds and an hour (five minutes without one); discovery for an hour. An unknown `kid` fetches the keys again at most every 30 seconds. While Qeet ID's keys can't be fetched, those in hand verify for an hour after they were fetched |
+| 🖥️ **Runtimes** | ML-DSA needs Web Crypto with ML-DSA: Node.js 24.7 or later (it warns once that the feature is experimental) or Bun (checked with 1.4.3). Not Node.js 22 or 24.0–24.6; Deno and Cloudflare Workers aren't checked. Elsewhere an ML-DSA ID token is refused with `unsupported_algorithm` and the reason in the log: the sign-in returns `authError=session_unavailable`, and a session renewed with one ends. ES256 works everywhere |
+| 🍪 **Cookie size** | The same as with ES256, about 0.9 KB: the cookie keeps no token. ML-DSA tokens (about 5 KB with ML-DSA-65, 6.8 KB with ML-DSA-87) live only in server memory. Without a refresh token the access token stays in the cookie, which then takes two or three chunks |
+
+It needs `@qeet-id/node` with ML-DSA support (`postQuantum` and `pqJwksUrl`).
 
 ## 🚨 Errors
 
