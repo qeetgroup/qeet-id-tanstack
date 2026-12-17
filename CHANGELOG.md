@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-17
+
+Follows the Qeet ID API's rename of tenant to organization and its single token endpoint, through
+`@qeet-id/node` 0.2.0. The session contract, the routes and the exports are unchanged.
+
 ### Changed (breaking)
 
 - **The session cookie keeps no token.** It holds the person's claims from the verified ID token (`sub`, email, name,
@@ -36,14 +41,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **A refused ID token's warning carries the verifier's reason**, and a renewed ID token that fails verification is
   logged before the session ends.
-
-## [0.2.0] — 2026-11-21
-
-Follows the Qeet ID API's rename of tenant to organization and its single token endpoint, through
-`@qeet-id/node` 0.2.0. The session contract, the routes and the exports are unchanged.
-
-### Changed
-
 - **Peers `@qeet-id/node` and `@qeet-id/react` are `^0.2.0`**: 0.1.0 of the node SDK calls routes and
   reads a claim the API no longer has.
 - **The session's organization is read from the ID token's `organization_id` claim**, which replaced
@@ -56,6 +53,12 @@ Follows the Qeet ID API's rename of tenant to organization and its single token 
   who keep using the application stay signed in.
 - **The code exchange and renewals post to `/v1/oauth/token`**, the API's one token endpoint (they
   posted to `/v1/oauth/token-code`, which is gone).
+
+### Fixed
+
+- **A `picture` that isn't a link stays out of the session.** Only an http(s) `picture` of at most 2,048
+  characters is kept; a whole image sent as a `data:` URL is dropped, so it can't push the session cookie past
+  Node.js's 16 KB header limit.
 
 ## [0.1.0] — 2026-11-05
 
