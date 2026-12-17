@@ -130,6 +130,15 @@ describe("signing in", () => {
     expect(jar.header()).not.toContain(accessToken!.slice(0, 40));
   });
 
+  it("keeps a picture link, but not a whole image, so the cookie stays small", async () => {
+    const { mock, jar, signIn, auth } = await setup();
+    mock.setPerson({ ...PERSON, picture: `data:image/png;base64,${"A".repeat(10_000)}` });
+    await signIn();
+    const { session } = await auth.loadSession(jar.request("/"));
+    expect(session?.user.picture).toBeNull();
+    expect(jar.header().length).toBeLessThan(8_000);
+  });
+
   it("maps missing claims to null, as the contract says", async () => {
     const { mock, jar, signIn, auth } = await setup();
     mock.setPerson({ sub: PERSON.sub, organization_id: PERSON.organization_id });

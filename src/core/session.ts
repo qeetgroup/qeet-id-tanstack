@@ -78,6 +78,16 @@ export function asSignInTransaction(value: unknown): SignInTransaction | undefin
   return ok ? (v as unknown as SignInTransaction) : undefined;
 }
 
+/** The longest `picture` the session keeps: a link fits in the cookie, a whole image doesn't. */
+const MAX_PICTURE_LENGTH = 2048;
+
+/** `picture` when it's an http(s) link short enough to keep; a `data:` image or anything else is dropped. */
+function pictureLink(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_PICTURE_LENGTH || !URL.canParse(value)) return null;
+  const { protocol } = new URL(value);
+  return protocol === "https:" || protocol === "http:" ? value : null;
+}
+
 /** The person and organization a verified ID token's claims name: only what the session shows. */
 export function fromClaims(claims: Record<string, unknown>): { user: StoredUser; organizationId: string | null } {
   const email = typeof claims.email === "string" && claims.email !== "" ? claims.email : null;
@@ -87,7 +97,7 @@ export function fromClaims(claims: Record<string, unknown>): { user: StoredUser;
       email,
       emailVerified: email !== null && claims.email_verified === true,
       name: typeof claims.name === "string" ? claims.name : null,
-      picture: typeof claims.picture === "string" ? claims.picture : null,
+      picture: pictureLink(claims.picture),
     },
     organizationId: typeof claims.organization_id === "string" && claims.organization_id !== "" ? claims.organization_id : null,
   };
