@@ -60,6 +60,7 @@ minute, and `getAccessToken` renews where an instance holds none.
 | Logout takes `client_id`, `post_logout_redirect_uri`, `state`, `id_token_hint`; no `logout_hint`. Without `id_token_hint` the person confirms on `{login}/sign-out` (this package's case); an unregistered `post_logout_redirect_uri` lands on the hosted signed-out page | `internal/federation/oidc/logout.go` (`endSession`) |
 | A spent refresh token presented again revokes every token of the (client, user). While `PQ_TOKENS_ENABLED` is on, a just-rotated one from the same client within 30 s, its replacement unused, gets the same new tokens instead (`oidc.refresh_token_retried`) | `internal/federation/oidc/refresh.go` (`renewableToken`, `handleRefreshReuse`) |
 | Both key sets send `Cache-Control: public, max-age=3600` | `internal/federation/oidc/discovery.go` |
+| `resource` (RFC 8707, one value) must be registered for the organisation, else `invalid_target` (at authorize, back at the redirect URI). The code carries it; the code exchange and a refresh may name only that one (another is `invalid_target`, none carries it forward). The access token's `aud` is the resource alone; the ID token's stays the client id | `internal/federation/oidc/resources.go` (`checkResource`), `authorization_code.go` (`redeemableCode`), `refresh.go` (`RefreshToken`), `internal/platform/crypto/tokens/issue.go` |
 | Access tokens 10 minutes, refresh tokens 168 hours (7 days) unused by default, restarted at each renewal | `internal/platform/config/config.go` |
 
 ## Testing

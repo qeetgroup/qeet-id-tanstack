@@ -128,7 +128,7 @@ export class OidcClient {
 
   /**
    * The authorization request (OpenID Connect Core §3.1.2.1): the code flow
-   * with PKCE S256 (RFC 7636), a `state` and a `nonce`.
+   * with PKCE S256 (RFC 7636), a `state`, a `nonce` and any `resource` (RFC 8707).
    */
   async authorizationUrl(request: { state: string; nonce: string; codeChallenge: string }): Promise<string> {
     const url = new URL((await this.metadata()).authorization_endpoint);
@@ -141,6 +141,7 @@ export class OidcClient {
       nonce: request.nonce,
       code_challenge: request.codeChallenge,
       code_challenge_method: "S256",
+      ...this.#resource(),
     }).toString();
     return url.toString();
   }
@@ -153,6 +154,7 @@ export class OidcClient {
       code,
       code_verifier: codeVerifier,
       redirect_uri: this.#config.redirectUri,
+      ...this.#resource(),
     });
   }
 
@@ -199,6 +201,8 @@ export class OidcClient {
       client_id: this.#config.clientId,
       client_secret: this.#config.clientSecret,
       refresh_token: refreshToken,
+      // A grant for another resource is refused with invalid_target (RFC 8707 §2.2).
+      ...this.#resource(),
     });
     this.#renewals.set(refreshToken, { result, startedAt: now });
     // A failure isn't kept: the next request may try again.
@@ -236,6 +240,12 @@ export class OidcClient {
     }).toString();
     return url.toString();
   }
+
+  /** The `resource` parameter (RFC 8707), when one is configured. */
+  #resource(): { resource: string } | Record<never, never> {
+    const resource = this.#config.resource;
+    return resource === undefined ? {} : { resource };
+  }
 }
 
 /** Discovery's `pq_jwks_uri`, the ML-DSA key set: undefined without one, null unless https on `jwks_uri`'s origin. */
@@ -251,8 +261,12 @@ function pqKeySetUrl(document: DiscoveryDocument): string | undefined | null {
  * Whether a failed renewal means the grant has ended (`invalid_grant`: the
  * refresh token was revoked, expired or spent, or the person was suspended or
  * left the organisation; `unauthorized_client`: the application may no
- * longer renew) or only that Qeet ID couldn't answer now.
+ * longer renew; `invalid_target`: the grant's resource isn't the configured
+ * one, or is no longer registered) or only that Qeet ID couldn't answer now.
  */
 export function renewalFailure(error: unknown): RenewalFailure {
-  return error instanceof OAuthError && (error.code === "invalid_grant" || error.code === "unauthorized_client") ? "ended" : "unavailable";
+  return error instanceof OAuthError &&
+    (error.code === "invalid_grant" || error.code === "unauthorized_client" || error.code === "invalid_target")
+    ? "ended"
+    : "unavailable";
 }
