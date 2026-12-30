@@ -1,9 +1,10 @@
 /**
  * A stand-in for Qeet ID, as a `fetch` function: discovery, JWKS, the
- * token endpoint (authorization_code and refresh_token with rotation and
- * reuse detection, as the server does), revocation, and the management API
- * lookups. Tokens are signed with real keys: ES256, or ML-DSA-65/87 for an
- * application Qeet ID signs with ML-DSA. Nothing leaves the process.
+ * token endpoint (authorization_code and refresh_token with rotation, reuse
+ * detection and RFC 8707 resources, as the server does), revocation, and the
+ * management API lookups. Tokens are signed with real keys: ES256, or
+ * ML-DSA-65/87 for an application Qeet ID signs with ML-DSA. Nothing leaves
+ * the process.
  */
 
 import { encodeBase64Url, utf8 } from "../../src/core/encoding.js";
@@ -15,6 +16,8 @@ export const CLIENT_SECRET = "cs_test_brightleaf_console_secret";
 export const ORIGIN = "https://app.brightleaffoods.in";
 export const REDIRECT_URI: string = `${ORIGIN}/auth/callback`;
 export const API_KEY = "qk_test_brightleaf";
+/** Qeet ID's default audience for an application's access token. */
+export const PLATFORM_AUDIENCE = "qeet-id";
 
 export const PERSON: Readonly<Record<"sub" | "organization_id" | "email" | "name" | "picture", string> & { email_verified: boolean }> =
   Object.freeze({
@@ -49,12 +52,16 @@ export interface Authorization {
   challenge: string;
   nonce: string;
   redirectUri: string;
+  /** The RFC 8707 resource the code carries; "" for none. */
+  resource: string;
   used: boolean;
 }
 
 export interface RefreshGrant {
   used: boolean;
   revoked: boolean;
+  /** The RFC 8707 resource the grant is bound to; "" for none. */
+  resource: string;
 }
 
 export interface MockQeetIdOptions {
@@ -96,6 +103,8 @@ export interface MockQeetIdState {
   tamper: ((idToken: string) => string | Promise<string>) | undefined;
   /** Added to the discovery document. */
   discovery: Record<string, unknown>;
+  /** The organisation's registered RFC 8707 resources. */
+  resources: Set<string>;
   organizationName: string;
   permissions: string[];
   grants: Array<Record<string, unknown>>;
@@ -156,6 +165,7 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     keySetCacheControl: "public, max-age=3600",
     tamper: undefined,
     discovery: {},
+    resources: new Set(),
     organizationName: "Brightleaf Foods",
     permissions: ["invoice.approve", "invoice.read"],
     grants: [
@@ -222,11 +232,12 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     return state.tamper ? state.tamper(token) : token;
   }
 
-  async function accessToken(): Promise<string> {
+  /** For a resource, the resource alone is the audience. */
+  async function accessToken(resource: string): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     return signJwt({
       iss: ISSUER,
-      aud: "qeet-id",
+      aud: resource === "" ? PLATFORM_AUDIENCE : resource,
       sub: person.sub,
       user_id: person.sub,
       organization_id: person.organization_id,
@@ -240,18 +251,18 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
     });
   }
 
-  function newRefreshToken(): string | undefined {
+  function newRefreshToken(resource: string): string | undefined {
     if (!state.refreshTokens) return undefined;
     const token = `rt_${++refreshCounter}_${crypto.randomUUID()}`;
-    grants.set(token, { used: false, revoked: false });
+    grants.set(token, { used: false, revoked: false, resource });
     return token;
   }
 
   const issued: MockQeetId["issued"] = [];
 
-  async function tokenAnswer(nonce?: string): Promise<Response> {
-    const refresh = newRefreshToken();
-    const answer = { access: await accessToken(), id: await idToken(nonce), refresh };
+  async function tokenAnswer(resource: string, nonce?: string): Promise<Response> {
+    const refresh = newRefreshToken(resource);
+    const answer = { access: await accessToken(resource), id: await idToken(nonce), refresh };
     issued.push(answer);
     return Response.json({
       access_token: answer.access,
@@ -265,6 +276,9 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
 
   const oauthError = (error: string, status = 400) => Response.json({ error, error_description: error }, { status });
 
+  /** Qeet ID's checkResource: none, or one the organisation registered. */
+  const unregistered = (resource: string) => resource !== "" && !state.resources.has(resource);
+
   async function tokenEndpoint(form: Record<string, string>): Promise<Response> {
     if (state.tokenGate) await state.tokenGate;
     if (state.tokenUnavailable) return Response.json({ error: { code: "server.unavailable", message: "Down" } }, { status: 503 });
@@ -277,7 +291,12 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
       if (authorization.redirectUri !== form.redirect_uri) return oauthError("invalid_grant");
       const digest = encodeBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8(form.code_verifier ?? ""))));
       if (digest !== authorization.challenge) return oauthError("invalid_grant");
-      return tokenAnswer(authorization.nonce || undefined);
+      // The code's resource wins; the token request may only name the same one.
+      const requested = form.resource ?? "";
+      if (authorization.resource !== "" && requested !== "" && requested !== authorization.resource) return oauthError("invalid_target");
+      const resource = authorization.resource || requested;
+      if (unregistered(resource)) return oauthError("invalid_target");
+      return tokenAnswer(resource, authorization.nonce || undefined);
     }
     if (form.grant_type === "refresh_token") {
       const grant = grants.get(form.refresh_token ?? "");
@@ -287,8 +306,12 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
         for (const other of grants.values()) other.revoked = true;
         return oauthError("invalid_grant");
       }
+      // A refresh may name only the bound resource; none carries it forward.
+      const requested = form.resource ?? "";
+      if (requested !== "" && requested !== grant.resource) return oauthError("invalid_target");
+      if (unregistered(grant.resource)) return oauthError("invalid_target");
       grant.used = true;
-      return tokenAnswer();
+      return tokenAnswer(grant.resource);
     }
     return oauthError("unsupported_grant_type");
   }
@@ -372,14 +395,21 @@ export async function createMockQeetId(options: MockQeetIdOptions = {}): Promise
       if (params.get("client_id") !== CLIENT_ID || params.get("response_type") !== "code") throw new Error("Bad authorization request");
       if (params.get("code_challenge_method") !== "S256" || (params.get("code_challenge") ?? "").length !== 43) throw new Error("No PKCE");
       const code = `ac_${++codeCounter}`;
-      authorizations.set(code, {
-        challenge: params.get("code_challenge") ?? "",
-        nonce: params.get("nonce") ?? "",
-        redirectUri: params.get("redirect_uri") ?? "",
-        used: false,
-      });
+      const resource = params.get("resource") ?? "";
       const callback = new URL(params.get("redirect_uri") ?? "");
-      callback.searchParams.set("code", code);
+      if (unregistered(resource)) {
+        // Qeet ID refuses an unregistered resource at authorize, back at the redirect URI.
+        callback.searchParams.set("error", "invalid_target");
+      } else {
+        authorizations.set(code, {
+          challenge: params.get("code_challenge") ?? "",
+          nonce: params.get("nonce") ?? "",
+          redirectUri: params.get("redirect_uri") ?? "",
+          resource,
+          used: false,
+        });
+        callback.searchParams.set("code", code);
+      }
       callback.searchParams.set("state", params.get("state") ?? "");
       callback.searchParams.set("iss", ISSUER);
       return callback.toString();

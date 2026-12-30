@@ -30,6 +30,7 @@ describe("loadConfig", () => {
       sessionMaxAgeSeconds: DEFAULT_SESSION_MAX_AGE_SECONDS,
       secureCookies: true,
       apiKey: undefined,
+      resource: undefined,
     });
     expect(config.routes.session).toBe("/auth/session");
     expect(config.clientSecret).toBe(CLIENT_SECRET);
@@ -59,6 +60,7 @@ describe("loadConfig", () => {
         QEET_ID_POST_SIGN_OUT_REDIRECT_URI: "https://brightleaffoods.in/signed-out?from=app",
         QEET_ID_SESSION_MAX_AGE: "28800",
         QEET_ID_COOKIE_SECRET: "new-0123456789abcdefghijklmnopqrstuvwxyz, old-0123456789abcdefghijklmnopqrstuvwxyz",
+        QEET_ID_RESOURCE: " https://orders.brightleaffoods.in ",
       }),
     );
     expect(config.basePath).toBe("/account/auth");
@@ -67,6 +69,33 @@ describe("loadConfig", () => {
     expect(config.postSignOutRedirectUri).toBe("https://brightleaffoods.in/signed-out?from=app");
     expect(config.sessionMaxAgeSeconds).toBe(28_800);
     expect(config.cookieSecrets).toEqual(["new-0123456789abcdefghijklmnopqrstuvwxyz", "old-0123456789abcdefghijklmnopqrstuvwxyz"]);
+    expect(config.resource).toBe("https://orders.brightleaffoods.in");
+  });
+
+  it.each([
+    // An https URL, never given a trailing slash.
+    "https://orders.brightleaffoods.in",
+    // A path, its trailing slash kept.
+    "https://api.brightleaffoods.in/orders/",
+    // A URN, which has no host.
+    "urn:brightleaf:orders",
+  ])("keeps QEET_ID_RESOURCE %s exactly as written, as Qeet ID matches it to the registered one", (resource) => {
+    expect(loadConfig(testEnv({ QEET_ID_RESOURCE: resource })).resource).toBe(resource);
+  });
+
+  it.each([
+    // No scheme.
+    "orders",
+    // A path, not a URI.
+    "/orders",
+    // A fragment (RFC 8707 §2).
+    "https://orders.brightleaffoods.in/#v1",
+    // An empty fragment.
+    "https://orders.brightleaffoods.in#",
+  ])("refuses QEET_ID_RESOURCE %s, without repeating it", (resource) => {
+    const problems = problemsOf(testEnv({ QEET_ID_RESOURCE: resource })).join("\n");
+    expect(problems).toMatch(/QEET_ID_RESOURCE must be an absolute URI without a fragment/);
+    expect(problems).not.toContain(resource);
   });
 
   it("allows plain http on this machine, without Secure cookies", () => {

@@ -115,6 +115,7 @@ In Qeet ID, create a **confidential web application** in your organisation, and 
 | `QEET_ID_POST_SIGN_OUT_REDIRECT_URI` | | Where Qeet ID sends people after signing out. Default `{your origin}/` |
 | `QEET_ID_SESSION_MAX_AGE` | | Seconds a session lasts without renewal. Default `604800` (7 days, Qeet ID's refresh token lifetime) |
 | `QEET_ID_API_KEY` | | A server-side API key: fills the session's organisation name, roles and permissions, and enables `checkPermission` |
+| `QEET_ID_RESOURCE` | | Your API's identifier, exactly as registered in Qeet ID, such as `https://orders.example.com`: the access token is then for that API alone. See [A token for your own API](#-a-token-for-your-own-api) |
 
 Plain `http` is accepted for `localhost` only; there the cookies drop `Secure` and the `__Host-` prefix. A missing or
 wrong variable throws a `ConfigurationError` naming every problem, never a value. To fail at startup rather than on the
@@ -282,13 +283,34 @@ Server-only helpers, from `@qeet-id/tanstack/server`:
 
 | Helper | |
 |:--|:--|
-| `getAccessToken()` | The session's access token, to call an API that accepts Qeet ID tokens. Held in the server's memory until its last minute; where this instance holds none (another instance signed the person in, or a restart), renewed with the refresh token, whose successor goes into the cookie. Keep it on the server |
+| `getAccessToken()` | The session's access token, to call an API that accepts Qeet ID tokens (with `QEET_ID_RESOURCE`, that API alone). Held in the server's memory until its last minute; where this instance holds none (another instance signed the person in, or a restart), renewed with the refresh token, whose successor goes into the cookie. Keep it on the server |
 | `checkPermission(permission)` | Asks Qeet ID now whether the signed-in person holds a permission (roles and attribute policies together). Needs `QEET_ID_API_KEY` |
 | `getQeetIDClient()` | The configured `@qeet-id/node` client, for the management API |
 | `authRouteHandlers` | The session routes' handlers |
 | `loadConfig()` | Reads and checks the environment; throws `ConfigurationError` |
 
 Called in the browser, the server-only helpers throw instead of running.
+
+## 🎯 A token for your own API
+
+To call one of your own APIs with a token made for it alone (RFC 8707):
+
+1. Register the API as a resource of your organisation, by its identifier: an absolute URI such as
+   `https://orders.example.com`, on a domain your organisation has verified, or a URN. The console has no screen for it
+   yet: use `POST /v1/organizations/{organizationID}/oidc/resources`, or
+   `getQeetIDClient().applications.resources.create()` with an API key that has `connection.write`.
+2. Set `QEET_ID_RESOURCE` to exactly that identifier.
+
+Sign-in then sends `resource` on the authorization request, the code exchange and every renewal, and the access token
+names that API alone in `aud`: Qeet ID's own API and every other service refuse it. Your API checks `aud` and the token's
+`organization_id` ([Protect your API](https://docs.qeet.in/id/guides/apps/protect-your-api/)).
+
+| | |
+|:--|:--|
+| ☝️ **One per app** | Qeet ID binds a sign-in to one resource and keeps it at every renewal |
+| 🔁 **Changed** | A session signed in for another resource, or for none, ends at its next renewal, and the person signs in again |
+| ➖ **Removed** | Sessions keep tokens for the old resource until they next sign in |
+| 🚫 **Not registered** | Sign-in comes back with `?authError=invalid_target`. A session whose resource is removed ends at its next renewal |
 
 ## 🏢 Organisations
 

@@ -14,6 +14,7 @@ import {
   type MockQeetIdOptions,
   ORIGIN,
   PERSON,
+  PLATFORM_AUDIENCE,
   REDIRECT_URI,
   createMockQeetId,
   testEnv,
@@ -23,6 +24,10 @@ const MINUTE = 60 * 1000;
 
 function headerOf(token: string | undefined): Record<string, unknown> {
   return JSON.parse(new TextDecoder().decode(decodeBase64Url(token?.split(".")[0] ?? ""))) as Record<string, unknown>;
+}
+
+function payloadOf(token: string | null | undefined): Record<string, unknown> {
+  return JSON.parse(new TextDecoder().decode(decodeBase64Url(token?.split(".")[1] ?? ""))) as Record<string, unknown>;
 }
 
 function signatureOf(token: string): Uint8Array<ArrayBuffer> {
@@ -965,6 +970,90 @@ describe("the access token", () => {
     const old = { v: 1, idToken: await mock.idToken(), accessToken: "at", accessTokenExpiresAt: Date.now() + MINUTE * 10 };
     jar.cookies.set("__Host-qeet-id-session", await seal({ ...old, refreshToken: null, expiresAt: Date.now() + MINUTE }, key!));
     expect(await auth.loadSession(jar.request("/"))).toEqual({ session: null, cookies: [expect.stringMatching(/Max-Age=0/)] });
+  });
+});
+
+describe("a resource (RFC 8707)", () => {
+  const ORDERS_API = "https://orders.brightleaffoods.in";
+  const BILLING_API = "urn:brightleaf:billing";
+
+  it("is asked for at sign-in, the code exchange and each renewal, and is the access token's only audience", async () => {
+    const { auth, jar, mock, advance } = await setup({ env: { QEET_ID_RESOURCE: ORDERS_API } });
+    mock.state.resources.add(ORDERS_API);
+    const start = await auth.startSignIn("/orders");
+    expect(new URL(start.location).searchParams.get("resource")).toBe(ORDERS_API);
+    jar.apply(start.cookies);
+    const done = await auth.finishSignIn(jar.request(mock.authorize(start.location)));
+    jar.apply(done.cookies);
+    expect(done.location).toBe("/orders");
+    expect(mock.callsTo("/v1/oauth/token")[0]?.form).toMatchObject({ grant_type: "authorization_code", resource: ORDERS_API });
+    expect(payloadOf((await auth.getAccessToken(jar.request("/"))).accessToken).aud).toBe(ORDERS_API);
+
+    advance(9.5 * MINUTE);
+    const request = jar.request("/");
+    expect((await auth.loadSession(request)).session?.user.id).toBe(PERSON.sub);
+    expect(mock.callsTo("/v1/oauth/token")[1]?.form).toMatchObject({ grant_type: "refresh_token", resource: ORDERS_API });
+    expect(payloadOf((await auth.getAccessToken(request)).accessToken).aud).toBe(ORDERS_API);
+  });
+
+  it("isn't asked for without QEET_ID_RESOURCE: the access token has Qeet ID's default audience", async () => {
+    const { auth, jar, mock, signIn, advance } = await setup();
+    expect(new URL((await auth.startSignIn("/")).location).searchParams.has("resource")).toBe(false);
+    await signIn();
+    advance(9.5 * MINUTE);
+    const request = jar.request("/");
+    await auth.loadSession(request);
+    const forms = mock.callsTo("/v1/oauth/token").map((call) => call.form);
+    expect(forms.map((form) => form?.grant_type)).toEqual(["authorization_code", "refresh_token"]);
+    for (const form of forms) expect(form).not.toHaveProperty("resource");
+    expect(payloadOf((await auth.getAccessToken(request)).accessToken).aud).toBe(PLATFORM_AUDIENCE);
+  });
+
+  it("returns Qeet ID's refusal of an unregistered one to the page as invalid_target, storing nothing", async () => {
+    const { jar, mock, signIn } = await setup({ env: { QEET_ID_RESOURCE: ORDERS_API } });
+    const done = await signIn("/orders");
+    expect(done.location).toBe("/orders?authError=invalid_target");
+    expect(jar.cookies.size).toBe(0);
+    expect(mock.callsTo("/v1/oauth/token")).toHaveLength(0);
+  });
+
+  it("ends a session made for another one at its next renewal, so the person signs in for the new one", async () => {
+    const { jar, mock, signIn } = await setup({ env: { QEET_ID_RESOURCE: ORDERS_API } });
+    mock.state.resources.add(ORDERS_API);
+    mock.state.resources.add(BILLING_API);
+    await signIn();
+    // The app now asks for another API: same cookie secret, a new QEET_ID_RESOURCE.
+    const moved = new QeetIDAuth(loadConfig(testEnv({ QEET_ID_RESOURCE: BILLING_API })), {
+      fetch: mock.fetch,
+      now: () => Date.now() + 9.5 * MINUTE,
+      logger: {},
+    });
+    const loaded = await moved.loadSession(jar.request("/"));
+    expect(mock.callsTo("/v1/oauth/token")[1]?.form).toMatchObject({ grant_type: "refresh_token", resource: BILLING_API });
+    expect(loaded.session).toBeNull();
+    expect(loaded.cookies).toEqual(["__Host-qeet-id-session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]);
+    jar.apply(loaded.cookies);
+
+    const start = await moved.startSignIn("/");
+    jar.apply(start.cookies);
+    jar.apply((await moved.finishSignIn(jar.request(mock.authorize(start.location)))).cookies);
+    expect(payloadOf((await moved.getAccessToken(jar.request("/"))).accessToken).aud).toBe(BILLING_API);
+  });
+
+  it("ends the session once its resource is no longer registered, rather than failing every request", async () => {
+    const { auth, jar, mock, signIn, advance } = await setup({ env: { QEET_ID_RESOURCE: ORDERS_API } });
+    mock.state.resources.add(ORDERS_API);
+    await signIn();
+    mock.state.resources.delete(ORDERS_API);
+    const cold = new QeetIDAuth(auth.config, { fetch: mock.fetch, logger: {} });
+    expect(await cold.getAccessToken(jar.request("/"))).toEqual({
+      accessToken: null,
+      cookies: ["__Host-qeet-id-session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"],
+    });
+    advance(11 * MINUTE);
+    const loaded = await auth.loadSession(jar.request("/"));
+    expect(loaded.session).toBeNull();
+    expect(loaded.cookies).toHaveLength(1);
   });
 });
 

@@ -6,6 +6,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A token for your own API: `QEET_ID_RESOURCE`** (RFC 8707). Set it to your API's identifier, exactly as registered
+  for your organisation in Qeet ID, and `resource` goes on the authorization request, the code exchange and every
+  renewal: `getAccessToken()` then returns a token whose `aud` is that API alone. It must be an absolute URI without a
+  fragment (`ConfigurationError` otherwise), and is kept exactly as written. A session signed in for another resource,
+  or for none, ends at its next renewal and the person signs in again; once the variable is removed, sessions keep the
+  old resource until they next sign in. An unregistered resource brings sign-in back with `?authError=invalid_target`.
+
+### Changed
+
+- **A renewal refused with `invalid_target` ends the session**, like `invalid_grant`: the grant is for another resource
+  than the configured one, or its resource is no longer registered, so no retry can renew it. It used to keep failing
+  until the access token expired, then answer `session_unavailable` on every request.
+
 ## [0.2.0] — 2026-12-17
 
 Follows the Qeet ID API's rename of tenant to organization and its single token endpoint, through
