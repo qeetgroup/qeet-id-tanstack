@@ -21,6 +21,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   than the configured one, or its resource is no longer registered, so no retry can renew it. It used to keep failing
   until the access token expired, then answer `session_unavailable` on every request.
 
+### Fixed
+
+- **`sessionMiddleware` in `requestMiddleware` type-checks under TypeScript 7.** Both middlewares were typed with the
+  app's `Register`, which loops through the app's own start config once `src/start.ts` lists one: server functions
+  failed with TS5115 or TS2589 and `context` lost its types. They now take `{}`, as `createMiddleware()` does. No
+  change at runtime.
+
 ## [0.2.0] — 2026-12-17
 
 Follows the Qeet ID API's rename of tenant to organization and its single token endpoint, through
