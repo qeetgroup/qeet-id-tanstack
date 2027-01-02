@@ -4,7 +4,8 @@
 
 ## Context
 
-The session keeps the access, ID and refresh tokens on the app's side, in a cookie the browser can't read
+The session keeps the person's verified claims and the refresh token on the app's side (the access token in server
+memory, the ID token dropped once verified), in a cookie the browser can't read
 (RFC 10017 §6.1.3.2: the BFF SHOULD encrypt its cookie contents). Several instances must read each
 other's cookies with nothing shared but a secret, and the secret must rotate without signing everyone out.
 

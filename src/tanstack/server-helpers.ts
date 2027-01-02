@@ -9,10 +9,13 @@ import { answerSessionRoute, askPermission, readAccessToken } from "./server-bod
 import { getQeetIDAuth } from "./runtime.js";
 
 /**
- * The current session's access token, renewed when it is close to expiry, to
- * call an API that accepts Qeet ID tokens. Keep it on the server.
+ * The current session's access token, to call an API that accepts Qeet ID
+ * tokens. Kept in this process's memory until its last minute; otherwise
+ * renewed with the session's refresh token, whose successor is set in the
+ * session cookie. Keep it on the server.
  *
  * @throws {NotSignedInError} when nobody is signed in.
+ * @throws {SessionUnavailableError} when Qeet ID can't be reached to renew it.
  */
 export const getAccessToken: () => Promise<string> = createServerOnlyFn(() => readAccessToken());
 

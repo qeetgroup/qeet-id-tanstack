@@ -4,7 +4,16 @@
  * against Qeet ID through `@qeet-id/node`.
  */
 
-import { type DiscoveryDocument, type Logger, OAuthError, QeetID, type TokenResponse, TokenVerifier, discover } from "@qeet-id/node";
+import {
+  type DiscoveryDocument,
+  type Logger,
+  OAuthError,
+  QeetID,
+  type TokenResponse,
+  TokenVerificationError,
+  TokenVerifier,
+  discover,
+} from "@qeet-id/node";
 import type { QeetIDConfig } from "./config.js";
 import { VERSION } from "./version.js";
 
@@ -28,8 +37,8 @@ export interface IdTokenClaims {
   exp: number;
   iat?: number;
   nonce?: string;
-  /** The organisation (Qeet ID tenant) the sign-in is for: always the application's own. */
-  tenant_id?: string;
+  /** The organization the sign-in is for: always the application's own. */
+  organization_id?: string;
   /** The hosted-login session. */
   sid?: string;
   auth_time?: number;
@@ -93,7 +102,14 @@ export class OidcClient {
         if (typeof document.authorization_endpoint !== "string" || typeof document.jwks_uri !== "string") {
           throw new TypeError("Qeet ID's discovery document has no authorization endpoint or JWKS.");
         }
-        if (this.#metadata?.document.issuer !== document.issuer || this.#metadata?.document.jwks_uri !== document.jwks_uri) {
+        // A new issuer or key set needs a new verifier.
+        const previous = this.#metadata?.document;
+        if (
+          !previous ||
+          previous.issuer !== document.issuer ||
+          previous.jwks_uri !== document.jwks_uri ||
+          previous.pq_jwks_uri !== document.pq_jwks_uri
+        ) {
           this.#verifier = undefined;
         }
         this.#metadata = { document, fetchedAt: this.#now() };
@@ -112,7 +128,7 @@ export class OidcClient {
 
   /**
    * The authorization request (OpenID Connect Core §3.1.2.1): the code flow
-   * with PKCE S256 (RFC 7636), a `state` and a `nonce`.
+   * with PKCE S256 (RFC 7636), a `state`, a `nonce` and any `resource` (RFC 8707).
    */
   async authorizationUrl(request: { state: string; nonce: string; codeChallenge: string }): Promise<string> {
     const url = new URL((await this.metadata()).authorization_endpoint);
@@ -125,6 +141,7 @@ export class OidcClient {
       nonce: request.nonce,
       code_challenge: request.codeChallenge,
       code_challenge_method: "S256",
+      ...this.#resource(),
     }).toString();
     return url.toString();
   }
@@ -137,20 +154,27 @@ export class OidcClient {
       code,
       code_verifier: codeVerifier,
       redirect_uri: this.#config.redirectUri,
+      ...this.#resource(),
     });
   }
 
   /**
-   * Verifies an ID token: its ES256 signature against Qeet ID's keys, `iss`,
-   * `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
+   * Verifies an ID token: its ES256 or ML-DSA signature against Qeet ID's keys,
+   * `iss`, `aud` (this application), `exp`, `iat` and `sub` (OpenID Connect Core
    * §3.1.3.7). The caller checks `nonce` at sign-in and `sub` at renewal.
    */
   async verifyIdToken(idToken: string): Promise<IdTokenClaims> {
     const metadata = await this.metadata();
+    const pqJwksUrl = pqKeySetUrl(metadata);
+    if (pqJwksUrl === null) {
+      throw new TokenVerificationError("jwks_unavailable", "Qeet ID's pq_jwks_uri isn't an https URL on jwks_uri's origin.");
+    }
     this.#verifier ??= new TokenVerifier({
       issuer: metadata.issuer,
       audience: this.#config.clientId,
       jwksUrl: metadata.jwks_uri,
+      // ML-DSA only where Qeet ID has post-quantum tokens on.
+      ...(pqJwksUrl === undefined ? {} : { postQuantum: true, pqJwksUrl }),
       ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
     });
     const claims = (await this.#verifier.verify(idToken)) as unknown as IdTokenClaims;
@@ -177,6 +201,8 @@ export class OidcClient {
       client_id: this.#config.clientId,
       client_secret: this.#config.clientSecret,
       refresh_token: refreshToken,
+      // A grant for another resource is refused with invalid_target (RFC 8707 §2.2).
+      ...this.#resource(),
     });
     this.#renewals.set(refreshToken, { result, startedAt: now });
     // A failure isn't kept: the next request may try again.
@@ -197,30 +223,50 @@ export class OidcClient {
   }
 
   /**
-   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2),
-   * which ends the person's hosted-login session at Qeet ID and comes back to
-   * `postLogoutRedirectUri` when Qeet ID has it registered. `undefined` when
+   * The RP-initiated sign-out URL (OpenID Connect RP-Initiated Logout 1.0 §2)
+   * with `client_id`, which ends the person's hosted-login session at Qeet ID
+   * and comes back to `postLogoutRedirectUri` when Qeet ID has it registered.
+   * The session keeps no ID token for `id_token_hint`, and Qeet ID has no
+   * `logout_hint`, so Qeet ID asks the person to confirm. `undefined` when
    * Qeet ID advertises no `end_session_endpoint`.
    */
-  async endSessionUrl(idToken: string, postLogoutRedirectUri: string): Promise<string | undefined> {
+  async endSessionUrl(postLogoutRedirectUri: string): Promise<string | undefined> {
     const endpoint = (await this.metadata()).end_session_endpoint;
     if (typeof endpoint !== "string") return undefined;
     const url = new URL(endpoint);
     url.search = new URLSearchParams({
-      id_token_hint: idToken,
       client_id: this.#config.clientId,
       post_logout_redirect_uri: postLogoutRedirectUri,
     }).toString();
     return url.toString();
   }
+
+  /** The `resource` parameter (RFC 8707), when one is configured. */
+  #resource(): { resource: string } | Record<never, never> {
+    const resource = this.#config.resource;
+    return resource === undefined ? {} : { resource };
+  }
+}
+
+/** Discovery's `pq_jwks_uri`, the ML-DSA key set: undefined without one, null unless https on `jwks_uri`'s origin. */
+function pqKeySetUrl(document: DiscoveryDocument): string | undefined | null {
+  const pq = document.pq_jwks_uri;
+  if (pq === undefined) return undefined;
+  if (typeof pq !== "string" || !URL.canParse(pq) || !URL.canParse(document.jwks_uri)) return null;
+  const url = new URL(pq);
+  return url.protocol === "https:" && url.origin === new URL(document.jwks_uri).origin ? pq : null;
 }
 
 /**
  * Whether a failed renewal means the grant has ended (`invalid_grant`: the
  * refresh token was revoked, expired or spent, or the person was suspended or
  * left the organisation; `unauthorized_client`: the application may no
- * longer renew) or only that Qeet ID couldn't answer now.
+ * longer renew; `invalid_target`: the grant's resource isn't the configured
+ * one, or is no longer registered) or only that Qeet ID couldn't answer now.
  */
 export function renewalFailure(error: unknown): RenewalFailure {
-  return error instanceof OAuthError && (error.code === "invalid_grant" || error.code === "unauthorized_client") ? "ended" : "unavailable";
+  return error instanceof OAuthError &&
+    (error.code === "invalid_grant" || error.code === "unauthorized_client" || error.code === "invalid_target")
+    ? "ended"
+    : "unavailable";
 }

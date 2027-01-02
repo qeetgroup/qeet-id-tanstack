@@ -31,7 +31,7 @@ bun run test           # vitest run
 bun run test:coverage
 ```
 
-`test/helpers/qeet-id.ts` stands in for Qeet ID (discovery, JWKS with a real ES256 key, the token endpoint
+`test/helpers/qeet-id.ts` stands in for Qeet ID (discovery, both key sets with real ES256 and ML-DSA keys, the token endpoint
 with refresh rotation and reuse detection, revocation, the management API); `CookieJar` plays the browser.
 Every route change gets a request-in, response-out test in `test/core/routes.test.ts`.
 

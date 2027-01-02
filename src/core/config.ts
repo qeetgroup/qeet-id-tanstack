@@ -11,8 +11,8 @@ import { ConfigurationError } from "./errors.js";
 export const DEFAULT_BASE_URL: string = "https://api.id.qeet.in";
 /** The scopes asked for unless `QEET_ID_SCOPES` says otherwise: the session's fields come from them. */
 export const DEFAULT_SCOPES: readonly string[] = Object.freeze(["openid", "email", "profile"]);
-/** How long a session lasts without being renewed, unless `QEET_ID_SESSION_MAX_AGE` says otherwise: 30 days, Qeet ID's refresh token lifetime. */
-export const DEFAULT_SESSION_MAX_AGE_SECONDS: number = 30 * 24 * 60 * 60;
+/** How long a session lasts without being renewed, unless `QEET_ID_SESSION_MAX_AGE` says otherwise: 7 days, Qeet ID's refresh token lifetime (7 days unused, restarted at each renewal). */
+export const DEFAULT_SESSION_MAX_AGE_SECONDS: number = 7 * 24 * 60 * 60;
 /** The shortest secret accepted in `QEET_ID_COOKIE_SECRET`. */
 export const MIN_COOKIE_SECRET_LENGTH: number = 32;
 
@@ -32,6 +32,8 @@ export const ENV = {
   postSignOutRedirectUri: "QEET_ID_POST_SIGN_OUT_REDIRECT_URI",
   sessionMaxAge: "QEET_ID_SESSION_MAX_AGE",
   apiKey: "QEET_ID_API_KEY",
+  // RFC 8707: the API the access token is for.
+  resource: "QEET_ID_RESOURCE",
 } as const;
 
 /**
@@ -65,6 +67,8 @@ export interface QeetIDConfig {
   readonly cookieSecrets: readonly string[];
   /** A server-side API key, to look up the organisation's name and the person's roles and permissions. */
   readonly apiKey: string | undefined;
+  /** Your API's RFC 8707 resource, as registered in Qeet ID: the access token's only audience. */
+  readonly resource: string | undefined;
 }
 
 /** The variables `loadConfig` reads: `process.env`, or any object with the same keys. */
@@ -155,6 +159,12 @@ export function loadConfig(env: QeetIDEnv = processEnv()): QeetIDConfig {
 
   const apiKey = value(ENV.apiKey);
 
+  // Kept as written: Qeet ID matches it to the registered identifier exactly.
+  const resource = value(ENV.resource);
+  if (resource !== undefined && !isResourceIndicator(resource)) {
+    problems.push(`${ENV.resource} must be an absolute URI without a fragment, as registered in Qeet ID, such as https://api.example.com.`);
+  }
+
   if (problems.length > 0) throw new ConfigurationError(problems);
 
   const config = {
@@ -168,6 +178,7 @@ export function loadConfig(env: QeetIDEnv = processEnv()): QeetIDConfig {
     postSignOutRedirectUri,
     sessionMaxAgeSeconds,
     secureCookies: origin.startsWith("https:"),
+    resource,
   };
   // The secrets stay out of JSON.stringify, console.log and util.inspect.
   Object.defineProperties(config, {
@@ -176,6 +187,11 @@ export function loadConfig(env: QeetIDEnv = processEnv()): QeetIDConfig {
     apiKey: { value: apiKey, enumerable: false },
   });
   return Object.freeze(config) as QeetIDConfig;
+}
+
+/** An RFC 8707 §2 resource indicator, as Qeet ID checks it: an absolute URI without a fragment. */
+function isResourceIndicator(raw: string): boolean {
+  return URL.canParse(raw) && !raw.includes("#");
 }
 
 function processEnv(): QeetIDEnv {
